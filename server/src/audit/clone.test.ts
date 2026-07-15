@@ -56,4 +56,14 @@ describe("cloneRepo", () => {
     expect(existsSync(join(r.dir, "README"))).toBe(true);
     expect(r.commit).toMatch(/^[0-9a-f]{40}$/);
   }, 60_000);
+
+  it("aborts a clone that exceeds the size cap during the clone itself", async () => {
+    await expect(
+      cloneRepo({
+        repoUrl: "https://github.com/octocat/Hello-World.git",
+        destParent: tmp(),
+        maxBytes: 1,
+      })
+    ).rejects.toThrow(/size cap/);
+  }, 60_000);
 });

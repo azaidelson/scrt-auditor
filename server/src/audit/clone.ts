@@ -64,6 +64,10 @@ export async function cloneRepo(opts: {
     HOME: process.env.HOME,
     GIT_TERMINAL_PROMPT: "0",
     GIT_LFS_SKIP_SMUDGE: "1",
+    // Prevent any global/system git config (credential helpers, insteadOf
+    // rewrites, extraheaders, etc.) from influencing this clone.
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_SYSTEM: "/dev/null",
   };
   let askpassDir: string | undefined;
   if (opts.githubToken) {
@@ -72,11 +76,37 @@ export async function cloneRepo(opts: {
     env = { ...env, ...askpass.env };
   }
 
-  const git: SimpleGit = simpleGit({ baseDir: opts.destParent });
+  const controller = new AbortController();
+  let abortedForSize = false;
+  const git: SimpleGit = simpleGit({
+    baseDir: opts.destParent,
+    timeout: { block: 120_000 },
+    abort: controller.signal,
+    // We explicitly set `-c credential.helper=` below to neutralize any
+    // credential helper configured in the user's global/system git config,
+    // and point GIT_CONFIG_GLOBAL/GIT_CONFIG_SYSTEM at /dev/null so that
+    // config can't reintroduce a helper or other unsafe settings (e.g.
+    // insteadOf rewrites, extraheaders). simple-git treats both of these as
+    // unsafe by default, so they must be allowed here.
+    unsafe: { allowUnsafeCredentialHelper: true, allowUnsafeConfigPaths: true },
+  });
+
+  const sizeWatch = setInterval(() => {
+    try {
+      if (dirSizeBytes(dir) > maxBytes) {
+        abortedForSize = true;
+        controller.abort();
+      }
+    } catch {
+      /* dir may not exist yet or be mid-write; ignore transient errors */
+    }
+  }, 500);
+
   try {
     await git.env(env).clone(opts.repoUrl, dir, [
       "--depth", "1", "--single-branch", "--no-tags",
       "-c", "http.followRedirects=false",
+      "-c", "credential.helper=",
     ]);
 
     const size = dirSizeBytes(dir);
@@ -91,9 +121,13 @@ export async function cloneRepo(opts: {
     return { dir, commit };
   } catch (err) {
     rmSync(dir, { recursive: true, force: true });
+    if (abortedForSize) {
+      throw new Error(`repository exceeds size cap (> ${maxBytes} bytes)`);
+    }
     const msg = err instanceof Error ? err.message : String(err);
     throw new Error(redactToken(msg, opts.githubToken));
   } finally {
+    clearInterval(sizeWatch);
     if (askpassDir) rmSync(askpassDir, { recursive: true, force: true });
   }
 }

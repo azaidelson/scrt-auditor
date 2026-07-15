@@ -44,18 +44,23 @@ export function buildShim(opts: ShimOpts): FastifyInstance {
     headers[auth.header] = auth.value;
 
     const target = opts.litellmBaseUrl.replace(/\/$/, "") + request.url;
-    const upstream = await undiciRequest(target, {
-      method: request.method as any,
-      headers,
-      body: request.body as Buffer | undefined,
-    });
+    try {
+      const upstream = await undiciRequest(target, {
+        method: request.method as any,
+        headers,
+        body: request.body as Buffer | undefined,
+      });
 
-    reply.code(upstream.statusCode);
-    for (const [k, v] of Object.entries(upstream.headers)) {
-      if (k.toLowerCase() === "content-length") continue;
-      if (typeof v === "string" || Array.isArray(v)) reply.header(k, v as any);
+      reply.code(upstream.statusCode);
+      const hopByHop = new Set(["content-length", "transfer-encoding", "connection", "keep-alive", "upgrade"]);
+      for (const [k, v] of Object.entries(upstream.headers)) {
+        if (hopByHop.has(k.toLowerCase())) continue;
+        if (typeof v === "string" || Array.isArray(v)) reply.header(k, v as any);
+      }
+      reply.send(upstream.body);
+    } catch {
+      reply.code(502).send({ error: "upstream request failed" });
     }
-    reply.send(Buffer.from(await upstream.body.arrayBuffer()));
   });
 
   return app;

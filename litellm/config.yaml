@@ -15,6 +15,8 @@ model_list:
 
 litellm_settings:
   forward_llm_provider_auth_headers: true
+  # Request/header logging must stay off so forwarded BYOK keys never reach logs.
+  set_verbose: false
 
 general_settings:
   disable_spend_logs: true
