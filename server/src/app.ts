@@ -1,0 +1,36 @@
+import Fastify, { type FastifyInstance } from "fastify";
+import cookie from "@fastify/cookie";
+import fastifyStatic from "@fastify/static";
+import { resolve } from "node:path";
+import { existsSync } from "node:fs";
+import type { Db } from "./db.js";
+import { registerAuthRoutes } from "./auth/routes.js";
+
+export interface BuildAppOpts {
+  db: Db;
+  jwtSecret: string;
+  isProd: boolean;
+  webDist?: string;
+}
+
+export function buildApp(opts: BuildAppOpts): FastifyInstance {
+  const app = Fastify({ logger: opts.isProd });
+  app.register(cookie);
+
+  app.get("/api/health", async () => ({ status: "ok" }));
+  registerAuthRoutes(app, { db: opts.db, jwtSecret: opts.jwtSecret, isProd: opts.isProd });
+
+  if (opts.webDist && existsSync(opts.webDist)) {
+    const root = resolve(opts.webDist);
+    app.register(fastifyStatic, { root, wildcard: false });
+    // SPA fallback: serve index.html for non-API GETs.
+    app.setNotFoundHandler((request, reply) => {
+      if (request.method === "GET" && !request.url.startsWith("/api/")) {
+        return reply.sendFile("index.html");
+      }
+      return reply.code(404).send({ error: "not found" });
+    });
+  }
+
+  return app;
+}
