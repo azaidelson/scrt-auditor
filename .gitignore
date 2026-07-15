@@ -6,3 +6,4 @@ tmp/
 dist-tsc/
 *.tsbuildinfo
 data/
+resume.sh
