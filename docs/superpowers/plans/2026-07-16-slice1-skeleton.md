@@ -6,18 +6,18 @@
 
 **Architecture:** One npm-workspace repo with three packages: `shared` (types), `server` (Fastify API + SQLite via better-sqlite3, later the job worker), `web` (React/Vite SPA). In production the server serves the built SPA statically; in dev Vite proxies `/api` to the server. Auth is a stateless JWT in an HTTP-only cookie; the JWT secret is generated once and persisted in SQLite so sessions survive restarts. The `audits` table and its startup "mark orphaned running/queued rows failed" cleanup are created now even though the worker arrives in Slice 2.
 
-**Tech Stack:** Node 20 (Docker) / TypeScript, Fastify 4, better-sqlite3, bcrypt, jsonwebtoken, @fastify/cookie, @fastify/static, zod, Vite + React 18 + react-router-dom, Vitest, Docker + docker-compose.
+**Tech Stack:** Node 20 (Docker **and** local dev, pinned via `.nvmrc`) / TypeScript, Fastify 4, better-sqlite3, bcryptjs (pure-JS, no native compile), jsonwebtoken, @fastify/cookie, @fastify/static, zod, Vite + React 18 + react-router-dom, Vitest, Docker + docker-compose.
 
 ## Global Constraints
 
 - **This is the SCRT Auditor MVP** per `docs/superpowers/specs/2026-07-15-scrt-auditor-design.md`. This plan implements spec §12 step 1 only.
 - **Never store secrets** (API keys, GitHub tokens) in SQLite or on disk — not relevant to this slice (no audit execution yet) but the `audits` table columns for them do **not** exist, by design.
-- **Passwords:** bcrypt with cost factor **≥ 12**.
+- **Passwords:** bcryptjs with cost factor **≥ 12** (pure-JS bcrypt; produces standard `$2a$`/`$2b$` hashes, no native build step).
 - **Session cookie:** `httpOnly: true`, `sameSite: 'strict'`, `path: '/'`, and `secure: true` in production (gated off in dev so localhost-over-http works).
 - **Auth vs authorization:** endpoints requiring login check a valid session; per-resource endpoints (added in later slices) must also check ownership. This slice adds only session auth.
 - **DB path** is configurable via `DATABASE_PATH` and defaults to `./data/auditor.db`; the `data/` dir is a persistent volume in Docker.
 - **TypeScript strict mode** on in every package.
-- Node engine: build/run on Node 20 in Docker; local dev may use Node ≥ 20.
+- **Node engine: use Node 20 for BOTH Docker and local dev/test.** The repo pins it via `.nvmrc` (Task 1); the executor MUST run `nvm use` (or otherwise select Node 20) before `npm install`/`npm test`, because `better-sqlite3` prebuilt binaries target LTS Node and may not exist for newer/odd versions (e.g. Node 23), forcing a source compile that fails without build tools.
 - Commit after every task with a `feat:`/`chore:`/`test:` message. Do **not** mention any AI tool in commit messages.
 
 ---
@@ -25,7 +25,7 @@
 ### Task 1: Monorepo scaffold + tooling
 
 **Files:**
-- Create: `package.json` (root), `tsconfig.base.json`, `vitest.config.ts`, `.dockerignore`
+- Create: `package.json` (root), `tsconfig.base.json`, `vitest.config.ts`, `.dockerignore`, `.nvmrc`
 - Modify: `.gitignore` (already exists — ensure entries below)
 - Create: `shared/package.json`, `shared/tsconfig.json`, `shared/src/index.ts`, `shared/src/smoke.test.ts`
 
@@ -110,6 +110,15 @@ data
 *.log
 ```
 
+- [ ] **Step 5b: Write `.nvmrc` (pin Node 20) and select it**
+
+`.nvmrc`:
+```
+20
+```
+
+Then run: `nvm install 20 >/dev/null 2>&1; nvm use` (or otherwise ensure `node -v` reports v20.x before proceeding). Verify: `node -v` → `v20.*`.
+
 - [ ] **Step 6: Create the `shared` package**
 
 `shared/package.json`:
@@ -130,9 +139,11 @@ data
 {
   "extends": "../tsconfig.base.json",
   "compilerOptions": { "outDir": "dist", "rootDir": "src", "composite": true },
-  "include": ["src"]
+  "include": ["src"],
+  "exclude": ["**/*.test.ts"]
 }
 ```
+(Excluding `*.test.ts` keeps compiled tests — and the `vitest` type dependency — out of `dist/`; Vitest runs the tests directly via esbuild, not via `tsc`.)
 
 `shared/src/index.ts`:
 ```typescript
@@ -270,14 +281,14 @@ git commit -m "feat: add shared domain types (audit status, model backend, publi
     "@auditor/shared": "*",
     "@fastify/cookie": "^9.3.1",
     "@fastify/static": "^7.0.4",
-    "bcrypt": "^5.1.1",
+    "bcryptjs": "^2.4.3",
     "better-sqlite3": "^11.1.2",
     "fastify": "^4.28.1",
     "jsonwebtoken": "^9.0.2",
     "zod": "^3.23.8"
   },
   "devDependencies": {
-    "@types/bcrypt": "^5.0.2",
+    "@types/bcryptjs": "^2.4.6",
     "@types/better-sqlite3": "^7.6.11",
     "@types/jsonwebtoken": "^9.0.6",
     "@types/node": "^20.14.0",
@@ -298,9 +309,11 @@ git commit -m "feat: add shared domain types (audit status, model backend, publi
     "types": ["node"]
   },
   "references": [{ "path": "../shared" }],
-  "include": ["src"]
+  "include": ["src"],
+  "exclude": ["**/*.test.ts"]
 }
 ```
+(As with `shared`, this keeps compiled test files out of `server/dist` — and therefore out of the Docker runtime image.)
 
 - [ ] **Step 3: Write the failing test**
 
@@ -398,7 +411,7 @@ describe("openDb", () => {
     const db = openDb(":memory:");
     db.prepare(
       "INSERT INTO users (email, password_hash, created_at) VALUES (?,?,?)"
-    ).run("a@b.c", "x", "2026-01-01T00:00:00Z");
+    ).run("user@example.com", "x", "2026-01-01T00:00:00Z");
     const insert = db.prepare(
       "INSERT INTO audits (user_id, repo, model, prompt, status, created_at) VALUES (?,?,?,?,?,?)"
     );
@@ -553,7 +566,7 @@ Expected: FAIL — `./passwords.js` not found.
 - [ ] **Step 3: Write `server/src/auth/passwords.ts`**
 
 ```typescript
-import bcrypt from "bcrypt";
+import bcrypt from "bcryptjs";
 
 const COST = 12;
 
@@ -604,12 +617,12 @@ const SECRET = "a".repeat(64);
 
 describe("jwt session", () => {
   it("round-trips valid claims", () => {
-    const token = signSession({ userId: 7, email: "a@b.c" }, SECRET);
+    const token = signSession({ userId: 7, email: "user@example.com" }, SECRET);
     const claims = verifySession(token, SECRET);
-    expect(claims).toEqual({ userId: 7, email: "a@b.c" });
+    expect(claims).toEqual({ userId: 7, email: "user@example.com" });
   });
   it("returns null for a token signed with a different secret", () => {
-    const token = signSession({ userId: 7, email: "a@b.c" }, SECRET);
+    const token = signSession({ userId: 7, email: "user@example.com" }, SECRET);
     expect(verifySession(token, "b".repeat(64))).toBeNull();
   });
   it("returns null for garbage", () => {
@@ -711,16 +724,16 @@ describe("auth routes", () => {
     const res = await app.inject({
       method: "POST",
       url: "/api/register",
-      payload: { email: "a@b.c", password: "hunter2!!" },
+      payload: { email: "user@example.com", password: "hunter2!!" },
     });
     expect(res.statusCode).toBe(201);
-    expect(res.json()).toMatchObject({ id: 1, email: "a@b.c" });
+    expect(res.json()).toMatchObject({ id: 1, email: "user@example.com" });
     expect(res.headers["set-cookie"]).toBeTruthy();
   });
 
   it("rejects duplicate email with 409", async () => {
     const app = makeApp();
-    const p = { email: "a@b.c", password: "hunter2!!" };
+    const p = { email: "user@example.com", password: "hunter2!!" };
     await app.inject({ method: "POST", url: "/api/register", payload: p });
     const res = await app.inject({ method: "POST", url: "/api/register", payload: p });
     expect(res.statusCode).toBe(409);
@@ -731,7 +744,7 @@ describe("auth routes", () => {
     const res = await app.inject({
       method: "POST",
       url: "/api/register",
-      payload: { email: "a@b.c", password: "short" },
+      payload: { email: "user@example.com", password: "short" },
     });
     expect(res.statusCode).toBe(400);
   });
@@ -741,18 +754,18 @@ describe("auth routes", () => {
     await app.inject({
       method: "POST",
       url: "/api/register",
-      payload: { email: "a@b.c", password: "hunter2!!" },
+      payload: { email: "user@example.com", password: "hunter2!!" },
     });
     const ok = await app.inject({
       method: "POST",
       url: "/api/login",
-      payload: { email: "a@b.c", password: "hunter2!!" },
+      payload: { email: "user@example.com", password: "hunter2!!" },
     });
     expect(ok.statusCode).toBe(200);
     const bad = await app.inject({
       method: "POST",
       url: "/api/login",
-      payload: { email: "a@b.c", password: "nope" },
+      payload: { email: "user@example.com", password: "nope" },
     });
     expect(bad.statusCode).toBe(401);
   });
@@ -765,12 +778,12 @@ describe("auth routes", () => {
     const reg = await app.inject({
       method: "POST",
       url: "/api/register",
-      payload: { email: "a@b.c", password: "hunter2!!" },
+      payload: { email: "user@example.com", password: "hunter2!!" },
     });
     const cookie = cookieFrom(reg);
     const me = await app.inject({ method: "GET", url: "/api/me", headers: { cookie } });
     expect(me.statusCode).toBe(200);
-    expect(me.json()).toMatchObject({ id: 1, email: "a@b.c" });
+    expect(me.json()).toMatchObject({ id: 1, email: "user@example.com" });
   });
 });
 ```
@@ -977,6 +990,8 @@ Run: `npm run build --workspace shared && npx tsx server/src/server.ts &` then
 `sleep 1 && curl -s localhost:3000/api/health`
 Expected: `{"status":"ok"}`. Then stop the background process (`kill %1`).
 
+Note: the default `webDist` (`"../web/dist"`) is cwd-relative and, run from the repo root here, points outside the repo — this is harmless because `web` isn't built yet, so `existsSync` is false and static serving is simply skipped while `/api/health` still answers. In Docker `WEB_DIST` is an absolute path, and under `npm run dev --workspace server` the cwd is `server/` so the relative path resolves correctly.
+
 - [ ] **Step 3: Commit**
 
 ```bash
@@ -989,7 +1004,7 @@ git commit -m "feat: add server entrypoint"
 ### Task 9: Web app (Vite + React) — register / login / dashboard
 
 **Files:**
-- Create: `web/package.json`, `web/tsconfig.json`, `web/tsconfig.node.json`, `web/vite.config.ts`, `web/index.html`, `web/src/main.tsx`, `web/src/api.ts`, `web/src/App.tsx`, `web/src/pages/Login.tsx`, `web/src/pages/Register.tsx`, `web/src/pages/Dashboard.tsx`
+- Create: `web/package.json`, `web/tsconfig.json`, `web/vite.config.ts`, `web/index.html`, `web/src/main.tsx`, `web/src/api.ts`, `web/src/App.tsx`, `web/src/pages/Login.tsx`, `web/src/pages/Register.tsx`, `web/src/pages/Dashboard.tsx`
 - Test: `web/src/api.test.ts`
 
 **Interfaces:**
@@ -1022,7 +1037,7 @@ git commit -m "feat: add server entrypoint"
 }
 ```
 
-- [ ] **Step 2: Create `web/tsconfig.json` and `web/tsconfig.node.json`**
+- [ ] **Step 2: Create `web/tsconfig.json`**
 
 `web/tsconfig.json`:
 ```json
@@ -1038,15 +1053,6 @@ git commit -m "feat: add server entrypoint"
     "types": ["vite/client"]
   },
   "include": ["src"]
-}
-```
-
-`web/tsconfig.node.json`:
-```json
-{
-  "extends": "../tsconfig.base.json",
-  "compilerOptions": { "module": "ESNext", "moduleResolution": "Bundler", "noEmit": true },
-  "include": ["vite.config.ts"]
 }
 ```
 
@@ -1095,9 +1101,9 @@ describe("api client", () => {
   it("register posts to /api/register with credentials included", async () => {
     const fetchMock = vi
       .spyOn(globalThis, "fetch")
-      .mockResolvedValue(new Response(JSON.stringify({ id: 1, email: "a@b.c" }), { status: 201 }));
-    const user = await register("a@b.c", "hunter2!!");
-    expect(user).toMatchObject({ id: 1, email: "a@b.c" });
+      .mockResolvedValue(new Response(JSON.stringify({ id: 1, email: "user@example.com" }), { status: 201 }));
+    const user = await register("user@example.com", "hunter2!!");
+    expect(user).toMatchObject({ id: 1, email: "user@example.com" });
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toBe("/api/register");
     expect((init as RequestInit).credentials).toBe("include");
@@ -1112,7 +1118,7 @@ describe("api client", () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response(JSON.stringify({ error: "invalid email or password" }), { status: 401 })
     );
-    await expect(login("a@b.c", "nope")).rejects.toThrow(/invalid/i);
+    await expect(login("user@example.com", "nope")).rejects.toThrow(/invalid/i);
   });
 });
 ```
@@ -1128,7 +1134,7 @@ Expected: FAIL — `./api.js` not found.
 export interface PublicUser {
   id: number;
   email: string;
-  createdAt?: string;
+  createdAt: string;
 }
 
 async function post(path: string, body: unknown): Promise<Response> {
@@ -1430,6 +1436,6 @@ git commit -m "chore: add Dockerfile and docker-compose for the app image"
 
 **2. Placeholder scan:** No "TBD"/"TODO"/"handle edge cases" — every code step shows complete code. ✅
 
-**3. Type consistency:** `SessionClaims { userId, email }` used identically in Tasks 6 and 7. `PublicUser` shape (`id`, `email`, `createdAt`) consistent across shared types, server responses, and `web/src/api.ts`. Cookie name `session` consistent between `routes.ts` and `app.test.ts`. `openDb`/`getOrCreateJwtSecret`/`buildApp` signatures match between definition (Tasks 4, 7) and use (Tasks 7, 8; `app.test.ts`). ✅
+**3. Type consistency:** `SessionClaims { userId, email }` used identically in Tasks 6 and 7. `PublicUser` shape (`id`, `email`, `createdAt: string` — required) matches across `shared/src/types.ts`, server responses, and `web/src/api.ts`. Cookie name `session` consistent between `routes.ts` and `app.test.ts`. `openDb`/`getOrCreateJwtSecret`/`cleanupOrphanedAudits`/`buildApp` signatures match between definition (Tasks 4, 7) and use (Tasks 7, 8; `app.test.ts`, `db.test.ts`). Test emails use a valid 2+ char TLD (`user@example.com`) so zod `.email()` accepts them. ✅
 
 **Note:** `cleanupOrphanedAudits` is exported and imported at the top of `db.test.ts` so the orphan-cleanup path is exercised directly (no ESM/`require` interop concerns).
