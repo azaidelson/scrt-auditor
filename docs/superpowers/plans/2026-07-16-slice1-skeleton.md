@@ -94,6 +94,8 @@ export default defineConfig({
 ```
 node_modules/
 dist/
+dist-tsc/
+*.tsbuildinfo
 data/
 *.log
 .env
@@ -105,6 +107,8 @@ data/
 node_modules
 **/node_modules
 **/dist
+**/dist-tsc
+**/*.tsbuildinfo
 data
 .git
 *.log
@@ -765,7 +769,7 @@ describe("auth routes", () => {
     const bad = await app.inject({
       method: "POST",
       url: "/api/login",
-      payload: { email: "user@example.com", password: "nope" },
+      payload: { email: "user@example.com", password: "wrongpass" },
     });
     expect(bad.statusCode).toBe(401);
   });
