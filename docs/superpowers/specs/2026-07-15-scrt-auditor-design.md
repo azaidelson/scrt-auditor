@@ -1,6 +1,6 @@
 # SCRT Auditor — MVP Design Spec
 
-**Status:** Draft for review (revised after review rounds 1–2)
+**Status:** Draft for review (revised after review rounds 1–3)
 **Date:** 2026-07-15
 **Target:** Demo MVP (optimize for a convincing end-to-end "TEE-attested, verifiable audit report" demo)
 
@@ -43,6 +43,19 @@ runtime-variable registers. Pinning a varying register would fail every legitima
 pinning too few would make "produced by SCRT Auditor" too loose. The pinned set + the
 rationale for each included/excluded register is documented with the published value.
 
+**Gating deploy-time assertion (the value prop depends on it):** confirm that a **stable**
+register **uniquely** captures the compose/image identity — i.e. app identity and
+boot-to-boot-variable data do **not** share one register such that no register is both
+stable and identifying (on TDX, `rtmr3` is a known risk here). If no clean separation
+exists on the target platform, "produced by SCRT Auditor" cannot be proven as designed and
+we escalate before the demo (candidate contingencies: a SecretVM measurement layout that
+isolates compose identity, or embedding an auditor build-id commitment into `report_data`
+alongside the key). This is a hard gate at §12 step 6, not an afterthought.
+
+**Multi-build note:** the verifier ships with a single expected value for the single MVP
+build; any rebuild changes the measurement. A production verifier would key expected
+measurements by build/`auditorImageDigest`. Accepted for the single-build MVP.
+
 Therefore:
 - The auditor is deployed from a specific docker-compose + image whose SecretVM launch
   produces a known measurement. We record and **publish that expected measurement** (the
@@ -59,9 +72,12 @@ Therefore:
 The TEE always attests that the auditor pipeline produced the report (given §2.1).
 Inference confidentiality, however, depends on the backend:
 
-- **SecretAI (e.g. `gpt-oss:120b` served confidentially):** inference runs inside a
-  TEE. Full end-to-end confidential story — code and prompt never leave a confidential
-  boundary.
+- **SecretAI (e.g. `gpt-oss:120b` served confidentially):** inference runs inside a TEE, so
+  the confidentiality boundary can extend to inference. **Honest caveat:** the MVP auditor
+  does **not** itself verify SecretAI's attestation, and code/prompt still cross a network
+  hop to the SecretAI endpoint — so this tier's confidentiality is **trusted (by
+  configuration), not attested by us**. The report states this explicitly rather than
+  claiming end-to-end proof.
 - **Claude (Anthropic) / OpenAI:** the model runs on the provider's servers, so code and
   prompt leave our TEE to reach the API. The report is still attestably "produced by the
   SCRT Auditor pipeline," but the model's reasoning was **not** confidential.
@@ -114,8 +130,12 @@ Deployed as a **docker-compose** stack (SecretVM's deployment + volume-mount mod
 │  │    /app/data/pubkey.pem   (ed25519 public key)                 │   │
 │  │    /app/data/quote.txt    (attestation quote)                  │   │
 │  └────────────────────────────────────────────────────────────────┘   │
-│         │ Anthropic Messages format (ANTHROPIC_BASE_URL → litellm)      │
-│         │ user's provider key forwarded via x-api-key header (BYOK)     │
+│         │ Anthropic Messages format                                     │
+│         │ ANTHROPIC_BASE_URL → in-app auth-injection shim (localhost)    │
+│         │   → attaches provider-correct upstream auth from in-memory key │
+│         ▼                                                                │
+│  ┌──── auth-injection shim (in app) ──── strips SDK auth, sets x-api-key │
+│  │      or Authorization: Bearer per backend ──► litellm ───────────┐   │
 │         ▼                                                                │
 │  ┌───────────────── litellm container ────────────────────────────┐   │
 │  │  Serves /v1/messages (Anthropic unified). Routes by model:      │  │
@@ -125,7 +145,7 @@ Deployed as a **docker-compose** stack (SecretVM's deployment + volume-mount mod
 │  │  forward_llm_provider_auth_headers: true  (BYOK passthrough)    │  │
 │  └────────────────────────────────────────────────────────────────┘   │
 │                                                                        │
-│  TEE signing service:  http://172.17.0.1:49153/sign  (host bridge)    │
+│  TEE signing service:  $SIGNING_URL (default 172.17.0.1:49153/sign)   │
 └────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -144,9 +164,11 @@ Deployed as a **docker-compose** stack (SecretVM's deployment + volume-mount mod
   forwarding would work for Claude and misauthenticate the other two. **Design:** the SDK
   is **spawned fresh per audit** (concurrency = 1) with `ANTHROPIC_BASE_URL` pointing at a
   **thin in-app auth-injection shim** (localhost). The shim (a) authenticates the SDK to
-  itself with a static gateway token, (b) attaches the **provider-correct upstream auth
-  header** (`x-api-key` vs `Authorization: Bearer`, chosen by the selected backend) built
-  from the **in-memory user key**, and (c) forwards to LiteLLM, which routes to the
+  itself with a static gateway token, then **strips all incoming auth headers** (so the
+  SDK's gateway token never travels upstream and cannot collide with `x-api-key`), (b)
+  attaches the **provider-correct upstream auth header** (`x-api-key` vs
+  `Authorization: Bearer`, chosen by the selected backend) built from the **in-memory user
+  key**, and (c) forwards to LiteLLM, which routes to the
   upstream by model alias (`claude`/`openai`/`secretai`). No user key touches LiteLLM
   config, the SDK env, our DB, or disk. Spawning fresh per job also avoids any per-job
   env/credential race in a long-lived SDK process.
@@ -167,6 +189,8 @@ Deployed as a **docker-compose** stack (SecretVM's deployment + volume-mount mod
   (signed JWT, short expiry, refreshed on activity).
 - `POST /api/logout` — clears the cookie. **Limitation (accepted for MVP):** with stateless
   JWTs, logout does not revoke an already-issued token before its (short) expiry.
+- The JWT signing secret is generated once and **persisted in SQLite** (within the TEE
+  boundary) so sessions survive app restarts; if absent at startup it is created.
 - All audit endpoints require a valid session. The Verify endpoints are public.
 
 ### 5.2 Audit intake
@@ -211,7 +235,11 @@ Pipeline:
    - Subagents are **defined programmatically** via the SDK `agents` option (not discovered
      from the repo). The orchestrator surveys the file tree, partitions the repo into
      **areas** (by directory/module, capped at N, default 4–8 configurable), and
-     **explicitly delegates** one area per subagent. Subagents run **foreground**
+     **explicitly delegates** one area per subagent. (The subagent navigates its area with
+     `Grep`/`Glob`/`Read` rather than ingesting it wholesale, so an area larger than a
+     context window is browsed, not dumped; genuinely huge repos are out of scope for the
+     MVP's tiny-sample demo — sub-chunking is a post-MVP degradation path.) Subagents run
+     **foreground**
      (`background: false`) so all results are collected before reconciliation; outputs are
      tracked via `parent_tool_use_id`.
    - Each subagent returns findings **validated against the finding schema**; malformed
@@ -231,6 +259,13 @@ Pipeline:
 
 ### 5.4 Report builder
 - Findings + metadata → HTML/CSS template → Puppeteer → PDF.
+- **Render is an injection surface — harden it.** Every field derived from the untrusted
+  repo, model output, or user `prompt` (finding `title`/`location`/`description`/
+  `recommendation`, repo URL, prompt text) MUST be **contextually output-escaped** in the
+  template (no raw HTML interpolation). Additionally, launch Chromium **offline** (no
+  network access), with **JavaScript disabled** and a strict CSP, and no `file://` access,
+  so a crafted field (e.g. `<img src=x onerror=...>` or a snippet containing `</script>`)
+  cannot execute or exfiltrate during rendering.
 - MUST include: title, repo + commit, audit prompt, timestamp, **the full list of
   models/agents used** (orchestrator, each subagent, **and the reconciler**), the
   **trust-boundary statement** for the selected model (§2.2), auditor version, a severity
@@ -266,9 +301,11 @@ Pipeline:
   Verification runs over the literal `manifest.json` bytes — **no re-canonicalization on
   the verify side**. (Serialization uses UTF-8, sorted keys, no insignificant whitespace,
   RFC 8785 / JCS style, but correctness does not depend on the verifier reproducing it.)
-- POST the manifest bytes to the TEE signing service
-  (`http://172.17.0.1:49153/sign`, `key_type=ed25519`, `payload=<manifest bytes>`); receive
-  a base64 ed25519 signature.
+- POST the manifest bytes to the TEE signing service at a **single configured address**
+  (`SIGNING_URL`, default `http://172.17.0.1:49153/sign`; `key_type=ed25519`,
+  `payload=<manifest bytes>`); receive a base64 ed25519 signature. The compose network
+  topology MUST make that address reachable (§11) — the address is configuration, not
+  hardcoded, so a custom-network gateway can be supplied without code changes.
 - **Signing wire-format invariant (must hold or verification silently fails):** the exact
   byte string the signing service signs MUST equal the exact `manifest.json` bytes in the
   bundle. Ed25519 signs the message as given, so we must know precisely how `/sign` treats
@@ -276,9 +313,15 @@ Pipeline:
   contains `{ } " :`), and whether it signs the **decoded** payload verbatim or a
   hash/hex/base64 transform of it. We pin this against the real service (transport encoding
   is reversed before signing; the signed message is the raw manifest bytes) and add a
-  **deploy-time round-trip check**: sign a known payload, verify the returned signature
-  against `pubkey.pem` over those exact bytes, and only proceed if it validates. If the
-  service signs a transform, the verifier applies the identical transform.
+  **deploy-time round-trip check** whose payload **exercises the full byte range**
+  (multi-byte UTF-8, newline, `"`, `{`, `\`, `%`, `+`) — not a benign ASCII string, since a
+  real audit's `prompt` contains exactly those — verifying the returned signature against
+  `pubkey.pem` over those exact bytes. If the service signs a transform, the verifier
+  applies the identical transform.
+- **Per-job fail-closed self-verify (mandatory):** before bundling, the worker **verifies
+  the signature it just received against the exact `manifest.json` bytes it is about to
+  ship** using `pubkey.pem`. On mismatch the job **fails** (§9) — a bad-wire-format bundle
+  can never be delivered, regardless of what the deploy-time check covered.
 - **Bundle** (`.zip`): `report.pdf` + `manifest.json` (exact signed bytes) + `signature`
   (base64) + `pubkey.pem` + `quote.txt`. Paths recorded on the `audits` row.
 
@@ -294,14 +337,17 @@ verify it.
 **Untrusted-upload hardening** (the endpoint is public and unauthenticated): bounded
 upload size, **safe zip extraction** (reject absolute paths and `..` traversal, cap entry
 count and total uncompressed size to prevent zip bombs), and PCCS calls made only after
-the bundle passes structural checks.
+the bundle passes structural checks. **Accepted-risk note:** with rate limiting a non-goal,
+this public endpoint's per-request outbound PCCS calls are an accepted amplification/cost
+DoS surface for the MVP.
 
+The MVP implements a **single attestation platform — TDX** (§11); SEV-SNP is out of scope.
 Steps (each shown pass/fail with reason):
-1. **Attestation genuine** — parse `quote.txt`; validate it is a genuine TDX/SEV-SNP quote
-   via PCCS / documented parsing path.
-2. **Auditor build match (§2.1)** — compare the quote's measurement registers (`mr_td`,
-   `rtmr0-3` / SEV launch measurement) against the **pinned expected SCRT Auditor
-   measurement**. Mismatch ⇒ "not produced by SCRT Auditor."
+1. **Attestation genuine** — parse `quote.txt`; validate it is a genuine TDX quote via
+   PCCS / documented parsing path.
+2. **Auditor build match (§2.1)** — compare the quote's **pinned identity register(s)**
+   (the stable TDX register(s) fixed at deploy per §2.1) against the **pinned expected SCRT
+   Auditor measurement**. Mismatch ⇒ "not produced by SCRT Auditor."
 3. **Key bound to TEE** — per the SecretVM signing spec, the ed25519 public key is embedded
    in the quote's `report_data` (first 32 bytes / 64 hex chars): extract those bytes and
    confirm they equal the raw key bytes of `pubkey.pem`. **Confirm this exact binding
@@ -357,7 +403,10 @@ anyone → Verify (server-side + PCCS) ← bundle.zip → measurement + attestat
   completion), never persisted, never in URLs/argv/`.git`/logs/errors. The provider key
   reaches the upstream via the in-app injection shim → LiteLLM (BYOK, forwarded not
   stored). **LiteLLM request/header/verbose logging is disabled** so forwarded keys are
-  never written to LiteLLM logs.
+  never written to LiteLLM logs. **Caveat:** to become an HTTP header the key is
+  materialized as an (immutable, un-zeroable) JS string per request, so copies may linger in
+  the GC heap until collected — the honest guarantee is "not persisted and no longer
+  referenced," not "provably wiped from RAM."
 - **Prompt privacy caveat:** the user's audit `prompt` is embedded verbatim in the signed
   manifest and the PDF (both distributable). The UI warns users not to paste secrets into
   the prompt.
@@ -402,10 +451,13 @@ Each failure sets `audits.status = failed` with a **secret-redacted** human-read
 
 - `docker-compose.yaml`: `app` + `litellm` services; SecretVM crypto volume mounts
   (`pubkey.pem`, `quote.txt`) into `app`.
-- **Signing-service reachability:** `app` must reach the host signing service at
-  `http://172.17.0.1:49153/sign` (SecretVM docker-bridge gateway). Ensure the compose
-  network exposes this — use the default bridge or add an `extra_hosts` host-gateway
-  mapping; verify reachability at deploy time (a startup health check).
+- **Signing-service reachability:** `app` reaches the host signing service via the
+  configured `SIGNING_URL` (§5.5, default `http://172.17.0.1:49153/sign`). `172.17.0.1` is
+  only the *default* Docker bridge gateway; a custom/named compose network uses a different
+  gateway. So **either** keep `app` on the default bridge **or** set `SIGNING_URL` to a
+  `host.docker.internal` name backed by an `extra_hosts: host-gateway` mapping — one
+  consistent choice, no hardcoded IP in code. A **startup health check** verifies
+  reachability and fails fast otherwise.
 - LiteLLM config: three backend model aliases + `forward_llm_provider_auth_headers: true`;
   no user keys in config.
 - **Deploy-time invariant checks (fail startup if any fails):** (a) sign a test payload via
