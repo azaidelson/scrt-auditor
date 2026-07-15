@@ -50,7 +50,9 @@ stable and identifying (on TDX, `rtmr3` is a known risk here). If no clean separ
 exists on the target platform, "produced by SCRT Auditor" cannot be proven as designed and
 we escalate before the demo (candidate contingencies: a SecretVM measurement layout that
 isolates compose identity, or embedding an auditor build-id commitment into `report_data`
-alongside the key). This is a hard gate at §12 step 6, not an afterthought.
+alongside the key — the latter **only if** the SecretVM platform lets the workload inject
+app-supplied bytes into `report_data`'s free 32 bytes, which is a platform capability we
+must confirm, not assume). This is a hard gate at §12 step 6, not an afterthought.
 
 **Multi-build note:** the verifier ships with a single expected value for the single MVP
 build; any rebuild changes the measurement. A production verifier would key expected
@@ -124,7 +126,9 @@ Deployed as a **docker-compose** stack (SecretVM's deployment + volume-mount mod
 │  │  React + Vite frontend  (UI, live progress, Verify page)       │   │
 │  │  Fastify API            (auth, intake, status, download, verify)│  │
 │  │  Job worker             (clone → agents → PDF → sign → bundle) │   │
-│  │  SQLite                 (users, audits)                        │   │
+│  │  SQLite                 (users, audits — on a persistent,      │   │
+│  │                          in-TEE-encrypted volume, not the       │   │
+│  │                          container's ephemeral FS)             │   │
 │  │  Puppeteer / Chromium   (HTML → PDF)                           │   │
 │  │  Mounted read-only from SecretVM host:                          │   │
 │  │    /app/data/pubkey.pem   (ed25519 public key)                 │   │
@@ -172,6 +176,16 @@ Deployed as a **docker-compose** stack (SecretVM's deployment + volume-mount mod
   upstream by model alias (`claude`/`openai`/`secretai`). No user key touches LiteLLM
   config, the SDK env, our DB, or disk. Spawning fresh per job also avoids any per-job
   env/credential race in a long-lived SDK process.
+  - **Shim→LiteLLM `Authorization` collision:** for OpenAI/SecretAI the shim sends
+    `Authorization: Bearer <userKey>` — the same header LiteLLM would use for its own inbound
+    master-key gate. LiteLLM inbound MUST therefore **not** consume `Authorization` (run
+    with inbound auth disabled on localhost, or gate it on a non-`Authorization` header), or
+    the master-key check fights the forwarded user key.
+  - **Shim key handling under concurrency = 1:** the shim is long-lived but injects the
+    *current job's* in-memory key; this is correct **only** because the worker is serial
+    (one active job → one current key). Raising concurrency would cross-inject keys between
+    jobs, so the shim's single-current-key model is explicitly tied to the §5.3 concurrency-1
+    invariant.
 - **Named spikes (build order §12 step 2), in priority order:**
   1. **BYOK/header-injection shim** — prove the shim carries the per-job user key to all
      three upstreams with correct per-provider auth headers, end to end.
@@ -192,6 +206,11 @@ Deployed as a **docker-compose** stack (SecretVM's deployment + volume-mount mod
 - The JWT signing secret is generated once and **persisted in SQLite** (within the TEE
   boundary) so sessions survive app restarts; if absent at startup it is created.
 - All audit endpoints require a valid session. The Verify endpoints are public.
+- **Authorization, not just authentication (IDOR guard):** every per-audit endpoint
+  (status, SSE progress, bundle/PDF download) MUST verify `audit.user_id ===
+  session.userId`. A valid session alone is insufficient — audit ids are sequential
+  integers handed to the client, so ownership must be checked on every read/download or
+  user A can read user B's prompt/findings.
 
 ### 5.2 Audit intake
 - `POST /api/audits`: `repoUrl`, `model` (`claude|openai|secretai`), `apiKey`, `prompt`,
@@ -204,6 +223,12 @@ Deployed as a **docker-compose** stack (SecretVM's deployment + volume-mount mod
     vulnerable and git follows HTTPS redirects. Additionally reject private/loopback/
     link-local resolutions, and **disable git cross-host redirect following** so a
     redirect can't escape the allowlisted host.
+  - **Reject (or strip) URL `userinfo`:** an `https://user:token@host/...` URL passes the
+    scheme + host-allowlist checks but (a) leaks the embedded credential verbatim into the
+    signed, distributable `manifest.repo` (§5.5) and PDF (§5.4), defeating the §8 secret
+    promise, and (b) enables allowlist bypass (`https://github.com@evil.com/...` has real
+    host `evil.com`). Parse with a real URL parser, reject any URL containing userinfo, and
+    resolve the allowlist against the **parsed host** (never a substring match).
   - `model` in enum; `apiKey`, `prompt` non-empty (bounded length).
 - Creates an `audits` row (`status = queued`) and hands the job — with **in-memory-only**
   secrets — to the worker. Returns the audit id. Secrets are never placed in the row.
@@ -287,7 +312,7 @@ Pipeline:
     "model": "claude|openai|secretai",
     "modelId": "<exact upstream model string, e.g. gpt-oss:120b>",
     "modelEndpoint": "<backend/endpoint identifier>",
-    "confidentialityTier": "confidential-inference | inference-off-tee",
+    "confidentialityTier": "confidential-inference-trusted | inference-off-tee",
     "agents": [
       {"role": "orchestrator", "modelId": "<...>"},
       {"role": "subagent", "area": "<...>", "modelId": "<...>"},
@@ -296,6 +321,9 @@ Pipeline:
     "createdAt": "<ISO-8601 UTC>"
   }
   ```
+  (`confidential-inference-trusted` deliberately encodes "trusted-by-config, not attested by
+  us" per §2.2, so the machine-readable tier can't be quoted as a stronger claim than the
+  prose report makes.)
 - **Canonicalization (fragility-proof):** serialize the manifest **once** to bytes, ship
   **those exact bytes** as `manifest.json` in the bundle, and sign **those exact bytes**.
   Verification runs over the literal `manifest.json` bytes — **no re-canonicalization on
@@ -450,7 +478,9 @@ Each failure sets `audits.status = failed` with a **secret-redacted** human-read
 ## 11. Deployment
 
 - `docker-compose.yaml`: `app` + `litellm` services; SecretVM crypto volume mounts
-  (`pubkey.pem`, `quote.txt`) into `app`.
+  (`pubkey.pem`, `quote.txt`, read-only) into `app`; a **persistent, in-TEE-encrypted
+  volume** for the SQLite DB (so users/sessions/audit history survive restarts — an
+  ephemeral container FS would wipe them, §5.1).
 - **Signing-service reachability:** `app` reaches the host signing service via the
   configured `SIGNING_URL` (§5.5, default `http://172.17.0.1:49153/sign`). `172.17.0.1` is
   only the *default* Docker bridge gateway; a custom/named compose network uses a different
@@ -483,8 +513,14 @@ Each failure sets `audits.status = failed` with a **secret-redacted** human-read
 3. **PDF report** — HTML template + Puppeteer; models/agents list (incl. reconciler) +
    trust statement + auditor version.
 4. **Signing + bundle** — manifest (incl. auditor identity), sign exact bytes, `.zip`.
-5. **Verify flow** — server-side endpoint + UI: measurement + attestation + key + signature
-   + hash, green/red.
+   - **Prerequisite for step 5's tests:** an **early throwaway SecretVM deploy** to capture
+     a real quote fixture and fix the identity-register selection (§2.1, §10). Without it,
+     the verify/integration tests can only run against a mock; do this before/at the start
+     of step 5 rather than discovering the §2.1 gate at the very end.
+5. **Verify flow** — standalone verifier module (CLI + endpoint + UI): measurement +
+   attestation + key + signature + hash, green/red; tested against the captured real quote
+   fixture (genuine → pass; flipped-expected-value / tampered-PDF / tampered-manifest → the
+   matching step red).
 6. **SecretVM deploy** — docker-compose, crypto mounts, LiteLLM wiring, signing-service
    reachability check; record + publish expected measurement; verify a real signed report
    end-to-end.
