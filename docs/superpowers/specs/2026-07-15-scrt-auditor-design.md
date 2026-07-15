@@ -1,6 +1,6 @@
 # SCRT Auditor — MVP Design Spec
 
-**Status:** Draft for review (revised after review round 1)
+**Status:** Draft for review (revised after review rounds 1–2)
 **Date:** 2026-07-15
 **Target:** Demo MVP (optimize for a convincing end-to-end "TEE-attested, verifiable audit report" demo)
 
@@ -14,8 +14,10 @@ spawning multiple subagents that review the code and a reconciliation pass that
 merges their findings — then renders a PDF report. The report's provenance is
 cryptographically signed by a key that provably lives inside the TEE, per the
 [SecretVM verifiable message signing spec](https://docs.scrt.network/secret-network-documentation/secretvm-confidential-virtual-machines/verifiable-message-signing).
-The user (or any third party) can independently verify the report was produced **by
-this auditor build, inside a genuine TEE**, and has not been tampered with.
+The verifier is a **standalone module** — runnable as a CLI outside the TEE and exposed
+as an app endpoint — so verification does not depend on trusting the very TEE under
+scrutiny. Any party with the bundle and PCCS reachability can confirm the report was
+produced **by this auditor build, inside a genuine TEE**, and has not been tampered with.
 
 **The core value proposition:** an AI-powered audit report whose origin, code
 provenance, and integrity are provable via TEE attestation + signature.
@@ -27,17 +29,26 @@ provenance, and integrity are provable via TEE attestation + signature.
 A genuine TEE quote alone only proves "*some* genuine TEE signed this." It does **not**
 prove our code ran — anyone can boot their own genuine SecretVM running arbitrary code,
 bind a key to its quote, and sign anything. To prove **"the SCRT Auditor build ran"**,
-verification MUST compare the **measurement registers in the quote** (TDX: `mr_td` and
-`rtmr0-3`; SEV-SNP: launch measurement) against a **published, pinned expected
-measurement for the SCRT Auditor build**.
+verification MUST compare the **identity measurement register(s) in the quote** against a
+**published, pinned expected measurement for the SCRT Auditor build**.
+
+**Platform + register selection (pin against a real quote, do not guess):** the MVP
+targets **one** attestation platform — **Intel TDX assumed** (SecretVM's documented
+default; confirm at deploy). Not every register is a stable "build identity": some
+capture firmware/kernel/initrd/compose-image identity (stable per build) while others are
+runtime-extended and can vary boot-to-boot. During the deploy slice (§12 step 6) we
+inspect a **real SecretVM quote** for this build, determine exactly which register(s)
+carry the docker-compose/image identity, and pin **only those** — explicitly ignoring
+runtime-variable registers. Pinning a varying register would fail every legitimate report;
+pinning too few would make "produced by SCRT Auditor" too loose. The pinned set + the
+rationale for each included/excluded register is documented with the published value.
 
 Therefore:
 - The auditor is deployed from a specific docker-compose + image whose SecretVM launch
   produces a known measurement. We record and **publish that expected measurement** (the
-  "auditor build fingerprint") as a trusted input to the verifier. (Derivation is
-  documented so a third party can reproduce/independently confirm it; for the MVP the
+  "auditor build fingerprint") as a trusted input to the verifier. (For the MVP the
   verifier ships with the expected value and documents how it was obtained from the
-  SecretVM deployment attestation.)
+  SecretVM deployment attestation; independent rederivation from source is post-MVP.)
 - The signed manifest (§5.5) records the auditor version + image digest, so the bundle
   is self-describing about *what* produced it.
 - The Verify flow (§5.6) checks the quote's measurement against the pinned expected
@@ -124,17 +135,29 @@ Deployed as a **docker-compose** stack (SecretVM's deployment + volume-mount mod
   Anthropic-format traffic and translates to the upstream provider, forwarding
   `anthropic-version` / `anthropic-beta` headers, `tool_use`/`tool_result` blocks,
   `cache_control`, and streaming per the Claude Code LLM gateway protocol.
-- **Per-job user key (BYOK):** LiteLLM is configured with
-  `forward_llm_provider_auth_headers: true`; the worker sends the **user's own provider
-  key** in the `x-api-key` header on every request, which LiteLLM forwards verbatim to the
-  upstream and never stores. No user keys in LiteLLM config or our DB. A LiteLLM model
-  alias per backend (`claude`/`openai`/`secretai`) selects the upstream.
-- **Primary feasibility spike (build order §12 step 2):** tool-call fidelity when driving
-  the **open/gpt-oss** model through translation. Mitigation: small, single-purpose
-  subagent tasks; schema-validate every subagent result; bounded retry on malformed
-  output. Fallback if unworkable for the open model within the demo timeline: restrict
-  SecretAI to a tool-reliable served model, or degrade gpt-oss to a chunked
-  (non-free-roaming) review path — decided at the spike, not now.
+- **Per-job user key (BYOK) via an in-app injection shim — this is the design's biggest
+  integration risk, so it is pinned here.** Problem: the SDK issues the HTTP requests, not
+  our worker, and it carries essentially **one** outbound gateway credential
+  (`ANTHROPIC_AUTH_TOKEN`); it has no clean hook to attach a *second, per-request* upstream
+  key. Worse, upstream header names differ — Anthropic wants `x-api-key`, OpenAI/SecretAI
+  want `Authorization: Bearer` — so LiteLLM's verbatim `forward_llm_provider_auth_headers`
+  forwarding would work for Claude and misauthenticate the other two. **Design:** the SDK
+  is **spawned fresh per audit** (concurrency = 1) with `ANTHROPIC_BASE_URL` pointing at a
+  **thin in-app auth-injection shim** (localhost). The shim (a) authenticates the SDK to
+  itself with a static gateway token, (b) attaches the **provider-correct upstream auth
+  header** (`x-api-key` vs `Authorization: Bearer`, chosen by the selected backend) built
+  from the **in-memory user key**, and (c) forwards to LiteLLM, which routes to the
+  upstream by model alias (`claude`/`openai`/`secretai`). No user key touches LiteLLM
+  config, the SDK env, our DB, or disk. Spawning fresh per job also avoids any per-job
+  env/credential race in a long-lived SDK process.
+- **Named spikes (build order §12 step 2), in priority order:**
+  1. **BYOK/header-injection shim** — prove the shim carries the per-job user key to all
+     three upstreams with correct per-provider auth headers, end to end.
+  2. **Tool-call fidelity for the open/gpt-oss model** through translation. Mitigation:
+     small single-purpose subagent tasks; schema-validate every subagent result; bounded
+     retry on malformed output. Fallback: restrict SecretAI to a tool-reliable served
+     model, or degrade gpt-oss to a chunked (non-free-roaming) review path — decided at the
+     spike, not now.
 
 ## 5. Components
 
@@ -151,9 +174,12 @@ Deployed as a **docker-compose** stack (SecretVM's deployment + volume-mount mod
   optional `githubToken`.
 - **Validation (hardened):**
   - `repoUrl` MUST be scheme `https` only. Reject `file://`, `git://`, `ssh://`, and
-    scp-like (`user@host:path`) forms. Reject hosts resolving to private/loopback/
-    link-local ranges (SSRF guard). Optionally restrict to an allowlist of known hosts
-    (github.com, gitlab.com) for the demo.
+    scp-like (`user@host:path`) forms. **A host allowlist is MANDATORY for the demo**
+    (github.com, gitlab.com) — this, not IP-range checks alone, is what actually closes
+    SSRF, since intake-time resolution + git's own re-resolution is TOCTOU-/DNS-rebinding-
+    vulnerable and git follows HTTPS redirects. Additionally reject private/loopback/
+    link-local resolutions, and **disable git cross-host redirect following** so a
+    redirect can't escape the allowlisted host.
   - `model` in enum; `apiKey`, `prompt` non-empty (bounded length).
 - Creates an `audits` row (`status = queued`) and hands the job — with **in-memory-only**
   secrets — to the worker. Returns the audit id. Secrets are never placed in the row.
@@ -243,15 +269,32 @@ Pipeline:
 - POST the manifest bytes to the TEE signing service
   (`http://172.17.0.1:49153/sign`, `key_type=ed25519`, `payload=<manifest bytes>`); receive
   a base64 ed25519 signature.
+- **Signing wire-format invariant (must hold or verification silently fails):** the exact
+  byte string the signing service signs MUST equal the exact `manifest.json` bytes in the
+  bundle. Ed25519 signs the message as given, so we must know precisely how `/sign` treats
+  `payload` — whether it JSON-body- or form-encodes it in transit (the JCS manifest
+  contains `{ } " :`), and whether it signs the **decoded** payload verbatim or a
+  hash/hex/base64 transform of it. We pin this against the real service (transport encoding
+  is reversed before signing; the signed message is the raw manifest bytes) and add a
+  **deploy-time round-trip check**: sign a known payload, verify the returned signature
+  against `pubkey.pem` over those exact bytes, and only proceed if it validates. If the
+  service signs a transform, the verifier applies the identical transform.
 - **Bundle** (`.zip`): `report.pdf` + `manifest.json` (exact signed bytes) + `signature`
   (base64) + `pubkey.pem` + `quote.txt`. Paths recorded on the `audits` row.
 
 ### 5.6 Verify flow
-Verification is exposed as a **server-side endpoint** (`POST /api/verify`, public) plus a
-UI page that uploads a bundle to it, and is documented as runnable standalone. It runs
-server-side because DCAP/TDX quote verification needs the SCRT Labs **PCCS** and
-cert-chain crypto — impractical in-browser. The bundle is **self-contained** (needs
-nothing from our DB), so any party can verify it with a verifier that can reach PCCS.
+Verification logic lives in a **standalone verifier module** with no dependency on our DB
+or the running auditor, exposed two ways: a **CLI runnable outside the TEE** (so a third
+party need not trust the TEE under scrutiny) and a public app endpoint `POST /api/verify`
++ UI page. It runs server-side / off-browser because DCAP/TDX quote verification needs the
+SCRT Labs **PCCS** and cert-chain crypto — impractical in-browser. The bundle is
+**self-contained** (needs nothing from our DB), so any party with PCCS reachability can
+verify it.
+
+**Untrusted-upload hardening** (the endpoint is public and unauthenticated): bounded
+upload size, **safe zip extraction** (reject absolute paths and `..` traversal, cap entry
+count and total uncompressed size to prevent zip bombs), and PCCS calls made only after
+the bundle passes structural checks.
 
 Steps (each shown pass/fail with reason):
 1. **Attestation genuine** — parse `quote.txt`; validate it is a genuine TDX/SEV-SNP quote
@@ -259,9 +302,13 @@ Steps (each shown pass/fail with reason):
 2. **Auditor build match (§2.1)** — compare the quote's measurement registers (`mr_td`,
    `rtmr0-3` / SEV launch measurement) against the **pinned expected SCRT Auditor
    measurement**. Mismatch ⇒ "not produced by SCRT Auditor."
-3. **Key bound to TEE** — the ed25519 public key is embedded in the quote's `report_data`
-   (first 32 bytes / 64 hex chars). Extract those bytes and confirm they equal the raw key
-   bytes of `pubkey.pem`.
+3. **Key bound to TEE** — per the SecretVM signing spec, the ed25519 public key is embedded
+   in the quote's `report_data` (first 32 bytes / 64 hex chars): extract those bytes and
+   confirm they equal the raw key bytes of `pubkey.pem`. **Confirm this exact binding
+   against a real quote at deploy** — if the platform instead stores a *digest* of the key
+   in `report_data`, switch step 3 to hash-`pubkey.pem`-and-compare. This step also assumes
+   the invariant that `quote.txt`'s bound key is the **same** key the host `/sign` service
+   uses (verified by the §11 deploy-time round-trip check).
 4. **Signature valid** — verify the ed25519 signature over the **literal `manifest.json`
    bytes** using `pubkey.pem`.
 5. **PDF integrity** — re-hash `report.pdf`, confirm it equals `manifest.pdfSha256`.
@@ -307,8 +354,13 @@ anyone → Verify (server-side + PCCS) ← bundle.zip → measurement + attestat
 ## 8. Secrets & security posture
 
 - **Model API key + GitHub token:** memory-only per job (`Buffer`, overwritten on
-  completion), never persisted, never in URLs/argv/`.git`/logs/errors. Passed to LiteLLM
-  per-request via `x-api-key` (BYOK, forwarded not stored).
+  completion), never persisted, never in URLs/argv/`.git`/logs/errors. The provider key
+  reaches the upstream via the in-app injection shim → LiteLLM (BYOK, forwarded not
+  stored). **LiteLLM request/header/verbose logging is disabled** so forwarded keys are
+  never written to LiteLLM logs.
+- **Prompt privacy caveat:** the user's audit `prompt` is embedded verbatim in the signed
+  manifest and the PDF (both distributable). The UI warns users not to paste secrets into
+  the prompt.
 - **Cloned repo:** `.git` removed post-clone; whole clone deleted after the audit.
 - **Audited repo is untrusted:** `settingSources: []`, read-only tool allowlist, no Bash/
   network, auto-memory disabled; content treated as data.
@@ -335,9 +387,12 @@ Each failure sets `audits.status = failed` with a **secret-redacted** human-read
   (hashing, duplicate email, session); repo-URL validator (accepts https, rejects
   file/ssh/scp/private-host); token redaction of error strings.
 - **Attestation/measurement verification** (separate from signature — a genuine quote
-  cannot be synthesized): use a **captured real quote fixture** from a SecretVM deploy plus
-  a **tampered copy**; assert genuine+matching-measurement → pass, tampered/wrong-measurement
-  → fail. Where a live quote is unavailable in CI, an explicit mock boundary stands in.
+  cannot be synthesized): use a **captured real quote fixture** from a SecretVM deploy.
+  Test the genuine path (real quote + correct pinned value → pass). Test the
+  **measurement-mismatch** path — the crux of §2.1 — by **flipping the pinned expected
+  value** against the real fixture (→ step 2 red), *not* by tampering the quote bytes
+  (tampering trips the cert-chain check, exercising a different code path). Where a live
+  quote is unavailable in CI, an explicit mock boundary stands in.
 - **Integration:** full audit pipeline against a tiny sample repo (mocked or cheap real
   model) → produces a valid signed bundle whose Verify flow passes all five steps.
 - **Verify flow:** known-good bundle → all green; tampered PDF, tampered manifest, and
@@ -353,18 +408,26 @@ Each failure sets `audits.status = failed` with a **secret-redacted** human-read
   mapping; verify reachability at deploy time (a startup health check).
 - LiteLLM config: three backend model aliases + `forward_llm_provider_auth_headers: true`;
   no user keys in config.
-- After deploy, **record the SecretVM attestation measurement** and publish it as the
-  pinned expected auditor measurement (§2.1) shipped with the verifier.
+- **Deploy-time invariant checks (fail startup if any fails):** (a) sign a test payload via
+  `/sign`, verify the signature against the mounted `pubkey.pem`, and confirm that key is
+  the one bound in `quote.txt`'s `report_data` — establishing that the boot-time quote and
+  the runtime signing key correspond (§5.6 step 3, §5.5 round-trip); (b) confirm the
+  signing service is reachable.
+- After deploy, inspect the real quote to **fix the identity register selection** (§2.1),
+  **record the SecretVM attestation measurement**, and publish it as the pinned expected
+  auditor measurement shipped with the verifier. Pin the attestation **platform** (TDX
+  assumed) and implement a single verification path for it.
 - Deploy to a SecretVM via secretvm tooling; then verify a real signed report end-to-end.
 
 ## 12. Build order (single implementation plan, sliced)
 
 1. **Skeleton** — Node/TS app, auth, SQLite, React shell, Docker. Users register/log in;
    startup orphan-job cleanup in place.
-2. **Audit engine** *(riskiest — do early, includes the gpt-oss tool-fidelity spike)* —
-   Agent SDK programmatic subagents + reconciliation behind LiteLLM (`/v1/messages` + BYOK),
-   locked-down/read-only, producing validated structured findings on a real repo. Includes
-   safe clone (GIT_ASKPASS, strip `.git`, SSRF/size/submodule guards).
+2. **Audit engine** *(riskiest — do early; leads with the two §4 spikes: (1) BYOK
+   header-injection shim, (2) gpt-oss tool-fidelity)* — Agent SDK programmatic subagents +
+   reconciliation behind the injection shim → LiteLLM (`/v1/messages`), locked-down/read-
+   only, producing validated structured findings on a real repo. Includes safe clone
+   (GIT_ASKPASS, strip `.git`, mandatory-host-allowlist/SSRF/size/submodule guards).
 3. **PDF report** — HTML template + Puppeteer; models/agents list (incl. reconciler) +
    trust statement + auditor version.
 4. **Signing + bundle** — manifest (incl. auditor identity), sign exact bytes, `.zip`.
