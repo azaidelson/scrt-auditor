@@ -3,3 +3,7 @@ node_modules/
 *.log
 dist/
 tmp/
+dist-tsc/
+*.tsbuildinfo
+data/
+resume.sh

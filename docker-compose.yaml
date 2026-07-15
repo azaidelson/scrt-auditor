@@ -1,0 +1,14 @@
+services:
+  app:
+    build: .
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+      DATABASE_PATH: /app/data/auditor.db
+      WEB_DIST: /app/web/dist
+    volumes:
+      - auditor-data:/app/data
+
+volumes:
+  auditor-data:
