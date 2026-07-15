@@ -7,8 +7,18 @@ services:
       NODE_ENV: production
       DATABASE_PATH: /app/data/auditor.db
       WEB_DIST: /app/web/dist
+      LITELLM_BASE_URL: http://litellm:4000
     volumes:
       - auditor-data:/app/data
+  litellm:
+    image: ghcr.io/berriai/litellm:main-v1.55.8
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    volumes:
+      - ./litellm/config.yaml:/app/config.yaml:ro
+    environment:
+      SECRETAI_API_BASE: ${SECRETAI_API_BASE:-http://localhost:8000/v1}
+    expose:
+      - "4000"
 
 volumes:
   auditor-data:

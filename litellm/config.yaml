@@ -1,0 +1,22 @@
+# LiteLLM gateway: serves Anthropic /v1/messages, routes to three backends.
+# User provider keys are NOT stored here — they arrive per-request via BYOK
+# (forward_llm_provider_auth_headers) from the auth-injection shim.
+model_list:
+  - model_name: claude
+    litellm_params:
+      model: anthropic/claude-opus-4-8
+  - model_name: openai
+    litellm_params:
+      model: openai/gpt-4o
+  - model_name: secretai
+    litellm_params:
+      model: openai/gpt-oss:120b
+      api_base: os.environ/SECRETAI_API_BASE
+
+litellm_settings:
+  forward_llm_provider_auth_headers: true
+  # Request/header logging must stay off so forwarded BYOK keys never reach logs.
+  set_verbose: false
+
+general_settings:
+  disable_spend_logs: true
