@@ -1,0 +1,262 @@
+import { describe, it, expect, afterEach, vi } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { FastifyInstance } from "fastify";
+import { openDb, getOrCreateJwtSecret, type Db } from "../db.js";
+import { buildApp } from "../app.js";
+import { AuditWorker } from "./worker.js";
+
+const dirsToClean: string[] = [];
+function tmpDir(prefix: string): string {
+  const d = mkdtempSync(join(tmpdir(), prefix));
+  dirsToClean.push(d);
+  return d;
+}
+afterEach(() => {
+  for (const d of dirsToClean.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+const finding = {
+  id: "F1",
+  severity: "high",
+  title: "t",
+  location: "l",
+  description: "d",
+  recommendation: "r",
+  discoveredBy: "security-auditor",
+};
+
+function makeApp(opts?: { cloneRepo?: any; runAudit?: any }): { app: FastifyInstance; db: Db; worker: AuditWorker } {
+  const db: Db = openDb(":memory:");
+  const workDir = tmpDir("routes-workdir-");
+  const cloneRepo =
+    opts?.cloneRepo ?? vi.fn(async () => ({ dir: tmpDir("routes-clone-"), commit: "abc123" }));
+  const runAudit =
+    opts?.runAudit ??
+    vi.fn(async () => ({ findings: [finding], agents: ["orchestrator:sonnet"], costUsd: 0.1, rawResult: "[]" }));
+  const worker = new AuditWorker({ db, workDir, cloneRepo, runAudit });
+  const app = buildApp({ db, jwtSecret: getOrCreateJwtSecret(db), isProd: false, worker });
+  return { app, db, worker };
+}
+
+function cookieFrom(res: { headers: Record<string, unknown> }): string {
+  const raw = res.headers["set-cookie"];
+  const str = Array.isArray(raw) ? raw[0] : (raw as string);
+  return str.split(";")[0];
+}
+
+async function registerUser(app: FastifyInstance, email: string): Promise<string> {
+  const res = await app.inject({
+    method: "POST",
+    url: "/api/register",
+    payload: { email, password: "hunter2!!" },
+  });
+  return cookieFrom(res);
+}
+
+function waitForStatus(
+  app: FastifyInstance,
+  cookie: string,
+  id: number,
+  timeoutMs = 3000
+): Promise<any> {
+  const start = Date.now();
+  return new Promise((resolve, reject) => {
+    const check = async () => {
+      const res = await app.inject({ method: "GET", url: `/api/audits/${id}`, headers: { cookie } });
+      const body = res.json();
+      if (body.status === "complete" || body.status === "failed") {
+        resolve(body);
+        return;
+      }
+      if (Date.now() - start > timeoutMs) {
+        reject(new Error(`timed out waiting for terminal status, got ${body.status}`));
+        return;
+      }
+      setTimeout(check, 10);
+    };
+    void check();
+  });
+}
+
+const validBody = {
+  repoUrl: "https://github.com/x/y",
+  model: "claude",
+  apiKey: "sk-test-secret-key",
+  prompt: "audit this repo",
+};
+
+describe("audit routes", () => {
+  it("401s unauthenticated access to any /api/audits* route", async () => {
+    const { app } = makeApp();
+    const paths = [
+      { method: "GET" as const, url: "/api/audits" },
+      { method: "POST" as const, url: "/api/audits" },
+      { method: "GET" as const, url: "/api/audits/1" },
+      { method: "GET" as const, url: "/api/audits/1/findings" },
+      { method: "GET" as const, url: "/api/audits/1/events" },
+    ];
+    for (const p of paths) {
+      const res = await app.inject({ method: p.method, url: p.url, payload: p.method === "POST" ? validBody : undefined });
+      expect(res.statusCode).toBe(401);
+    }
+  });
+
+  it("POST /api/audits with a valid body enqueues and never stores the secrets", async () => {
+    const { app, db } = makeApp();
+    const cookie = await registerUser(app, "a@example.com");
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/audits",
+      headers: { cookie },
+      payload: validBody,
+    });
+    expect(res.statusCode).toBe(201);
+    const { id } = res.json();
+    expect(typeof id).toBe("number");
+
+    const row = db.prepare("SELECT * FROM audits WHERE id=?").get(id) as Record<string, unknown>;
+    // The in-process worker may have already picked up and even finished the job by
+    // the time we look; what matters here is that a row was created with the right
+    // shape and that secrets never touched the DB, not the exact status timing.
+    expect(["queued", "running", "complete", "failed"]).toContain(row.status);
+    expect(row.repo).toBe(validBody.repoUrl);
+    expect(row.model).toBe("claude");
+    expect(row.prompt).toBe(validBody.prompt);
+
+    // No column anywhere should hold the api key.
+    const values = Object.values(row).map((v) => (v == null ? "" : String(v)));
+    for (const v of values) {
+      expect(v).not.toContain(validBody.apiKey);
+    }
+    const columns = Object.keys(row);
+    expect(columns.join(",")).not.toMatch(/apiKey|api_key|githubToken|github_token/i);
+  });
+
+  it("POST /api/audits with an invalid body (bad model) 400s", async () => {
+    const { app } = makeApp();
+    const cookie = await registerUser(app, "a@example.com");
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/audits",
+      headers: { cookie },
+      payload: { ...validBody, model: "not-a-model" },
+    });
+    expect(res.statusCode).toBe(400);
+  });
+
+  it("POST /api/audits with an invalid body (empty prompt) 400s", async () => {
+    const { app } = makeApp();
+    const cookie = await registerUser(app, "a@example.com");
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/audits",
+      headers: { cookie },
+      payload: { ...validBody, prompt: "" },
+    });
+    expect(res.statusCode).toBe(400);
+  });
+
+  it("GET /api/audits lists only the current user's audits, newest first", async () => {
+    const { app } = makeApp();
+    const cookieA = await registerUser(app, "a@example.com");
+    const cookieB = await registerUser(app, "b@example.com");
+
+    await app.inject({ method: "POST", url: "/api/audits", headers: { cookie: cookieA }, payload: validBody });
+    await app.inject({
+      method: "POST",
+      url: "/api/audits",
+      headers: { cookie: cookieA },
+      payload: { ...validBody, repoUrl: "https://github.com/x/z" },
+    });
+    await app.inject({ method: "POST", url: "/api/audits", headers: { cookie: cookieB }, payload: validBody });
+
+    const res = await app.inject({ method: "GET", url: "/api/audits", headers: { cookie: cookieA } });
+    expect(res.statusCode).toBe(200);
+    const list = res.json();
+    expect(list).toHaveLength(2);
+    expect(list[0].repo).toBe("https://github.com/x/z");
+    expect(list[1].repo).toBe(validBody.repoUrl);
+    for (const item of list) {
+      expect(item).not.toHaveProperty("apiKey");
+      expect(item).not.toHaveProperty("prompt_secrets");
+    }
+  });
+
+  it("IDOR: user B cannot GET user A's audit (404) nor its findings (404)", async () => {
+    const { app } = makeApp();
+    const cookieA = await registerUser(app, "a@example.com");
+    const cookieB = await registerUser(app, "b@example.com");
+
+    const created = await app.inject({
+      method: "POST",
+      url: "/api/audits",
+      headers: { cookie: cookieA },
+      payload: validBody,
+    });
+    const { id } = created.json();
+
+    const getRes = await app.inject({ method: "GET", url: `/api/audits/${id}`, headers: { cookie: cookieB } });
+    expect(getRes.statusCode).toBe(404);
+
+    const findingsRes = await app.inject({
+      method: "GET",
+      url: `/api/audits/${id}/findings`,
+      headers: { cookie: cookieB },
+    });
+    expect(findingsRes.statusCode).toBe(404);
+
+    // Owner can access fine.
+    const ownerRes = await app.inject({ method: "GET", url: `/api/audits/${id}`, headers: { cookie: cookieA } });
+    expect(ownerRes.statusCode).toBe(200);
+  });
+
+  it("GET /api/audits/:id for a nonexistent id 404s", async () => {
+    const { app } = makeApp();
+    const cookie = await registerUser(app, "a@example.com");
+    const res = await app.inject({ method: "GET", url: "/api/audits/999999", headers: { cookie } });
+    expect(res.statusCode).toBe(404);
+  });
+
+  it("runs a job end to end: status becomes complete and findings are retrievable", async () => {
+    const { app } = makeApp();
+    const cookie = await registerUser(app, "a@example.com");
+    const created = await app.inject({
+      method: "POST",
+      url: "/api/audits",
+      headers: { cookie },
+      payload: validBody,
+    });
+    const { id } = created.json();
+
+    const finalRow = await waitForStatus(app, cookie, id);
+    expect(finalRow.status).toBe("complete");
+    expect(finalRow.repo).toBe(validBody.repoUrl);
+
+    const findingsRes = await app.inject({ method: "GET", url: `/api/audits/${id}/findings`, headers: { cookie } });
+    expect(findingsRes.statusCode).toBe(200);
+    expect(findingsRes.json()).toEqual({ findings: [finding] });
+  });
+
+  it("GET /api/audits/:id/events is an SSE stream for the owner and 404s for a non-owner", async () => {
+    const { app } = makeApp();
+    const cookieA = await registerUser(app, "a@example.com");
+    const cookieB = await registerUser(app, "b@example.com");
+    const created = await app.inject({
+      method: "POST",
+      url: "/api/audits",
+      headers: { cookie: cookieA },
+      payload: validBody,
+    });
+    const { id } = created.json();
+
+    const nonOwner = await app.inject({ method: "GET", url: `/api/audits/${id}/events`, headers: { cookie: cookieB } });
+    expect(nonOwner.statusCode).toBe(404);
+
+    const owner = await app.inject({ method: "GET", url: `/api/audits/${id}/events`, headers: { cookie: cookieA } });
+    expect(owner.statusCode).toBe(200);
+    expect(owner.headers["content-type"]).toMatch(/text\/event-stream/);
+  });
+});
