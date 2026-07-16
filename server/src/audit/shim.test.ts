@@ -47,7 +47,29 @@ describe("buildShim forwarding", () => {
     expect(res.statusCode).toBe(200);
     expect(seen!.headers.authorization).toBe("Bearer USERKEY");
     expect(seen!.headers["x-api-key"]).toBeUndefined();
+    // Non-claude backends are unaffected: body passes through untouched.
     expect(seen!.body).toEqual({ model: "x", messages: [] });
+    await shim.close();
+  });
+
+  it("also injects the job key as a body-level api_key for the claude backend", async () => {
+    // LiteLLM 1.55.8 resolves its own upstream auth header at request-validation
+    // time and that overwrites any forwarded x-api-key header, so a header-only
+    // key never reaches Anthropic. The body-level `api_key` field is the one
+    // per-request override LiteLLM actually honors - see shim.ts for detail.
+    const shim = buildShim({
+      litellmBaseUrl: upstreamUrl,
+      getJobKey: () => ({ backend: "claude", key: "REALJOBKEY" }),
+    });
+    const res = await shim.inject({
+      method: "POST",
+      url: "/v1/messages",
+      headers: { "content-type": "application/json" },
+      payload: { model: "claude-opus-4-8", messages: [] },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(seen!.headers["x-api-key"]).toBe("REALJOBKEY");
+    expect(seen!.body).toEqual({ model: "claude-opus-4-8", messages: [], api_key: "REALJOBKEY" });
     await shim.close();
   });
 

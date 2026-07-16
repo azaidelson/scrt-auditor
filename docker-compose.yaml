@@ -11,7 +11,13 @@ services:
     volumes:
       - auditor-data:/app/data
   litellm:
-    image: ghcr.io/berriai/litellm:main-v1.55.8
+    # main-v1.55.8 (Dec 2024) pins litellm 1.55.8, whose deprecated /v1/messages
+    # endpoint pydantic-validates against a schema that predates the modern
+    # Agent SDK request shape (rejects role:"system" messages and current tool
+    # schemas with a 422 before the request ever reaches Anthropic). Pinned by
+    # digest (not a floating tag) for reproducibility; corresponds to
+    # litellm==1.94.0 at the time this was pinned.
+    image: ghcr.io/berriai/litellm:main-latest@sha256:4d00db88fc8aba3e2c1cfaddbce6ae81f6de3b8826148e428ecbcc99b0a0f62b
     command: ["--config", "/app/config.yaml", "--port", "4000"]
     volumes:
       - ./litellm/config.yaml:/app/config.yaml:ro

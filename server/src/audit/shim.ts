@@ -20,6 +20,19 @@ export interface ShimOpts {
 export function buildShim(opts: ShimOpts): FastifyInstance {
   const app = Fastify();
 
+  // Node's http.Server defaults keepAliveTimeout to 5s. An audit run is a long
+  // multi-turn conversation (each turn does real tool work - repo reads,
+  // subagent delegation - between calls), so the Agent SDK's client can easily
+  // leave a keep-alive connection to this shim idle for longer than that. When
+  // it then reuses the socket for the next call, our server has already torn
+  // it down, and the client sees the connection reset mid-request - which the
+  // Claude Code CLI reports as "API returned an empty or malformed response
+  // (HTTP 200) - check for a proxy or gateway intercepting the request".
+  // Raise both well above any plausible inter-turn idle gap. (headersTimeout
+  // must be > keepAliveTimeout or Node's http server throws at startup.)
+  app.server.keepAliveTimeout = 620_000;
+  app.server.headersTimeout = 630_000;
+
   const rawBodyParser = (_req: unknown, body: Buffer, done: (err: Error | null, body?: Buffer) => void) =>
     done(null, body);
   app.addContentTypeParser("application/json", { parseAs: "buffer" }, rawBodyParser);
@@ -42,22 +55,70 @@ export function buildShim(opts: ShimOpts): FastifyInstance {
       if (typeof v === "string") headers[k] = v;
     }
     headers[auth.header] = auth.value;
+    // Force identity encoding upstream: we forward the upstream response body
+    // through undici as opaque bytes (no decompression), so if litellm honors
+    // the SDK's real Accept-Encoding (gzip/br/zstd) the client would have to
+    // decompress a stream that passed through an extra unbuffered hop - any
+    // truncation there (idle timeout, connection reset) surfaces to the SDK
+    // as "empty or malformed response" instead of a clear transport error.
+    headers["accept-encoding"] = "identity";
+    // Force a fresh TCP connection to litellm on every call instead of letting
+    // undici pool/reuse a keep-alive socket. An audit run spaces model calls
+    // out by however long real tool work takes between turns, which can
+    // easily exceed litellm's (uvicorn) server-side idle-connection timeout;
+    // reusing a socket litellm already closed on its end produces a corrupt
+    // read that surfaces to the Agent SDK as "empty or malformed response".
+    // This is a loopback/docker-network hop, so paying a fresh handshake per
+    // call is cheap.
+    headers["connection"] = "close";
+
+    // LiteLLM (validated against 1.55.8) resolves the upstream provider's auth
+    // header itself from its own config/env at request-validation time, and
+    // that resolved value clobbers any forwarded x-api-key/authorization
+    // header when it builds the outbound request — so a header-only BYOK key
+    // never reaches Anthropic. The one mechanism LiteLLM actually honors
+    // per-request is a body-level `api_key` field (its "dynamic api key"
+    // path), which does take priority. Inject it there for the claude
+    // backend so the real per-job key is what gets sent upstream.
+    let body: Buffer | undefined = request.body as Buffer | undefined;
+    if (job.backend === "claude" && body && body.length > 0) {
+      try {
+        const parsed = JSON.parse(body.toString("utf8"));
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          parsed.api_key = job.key;
+          body = Buffer.from(JSON.stringify(parsed), "utf8");
+        }
+      } catch {
+        // Not JSON (or malformed) - forward the original body unchanged;
+        // the header injection above is the fallback for that case.
+      }
+    }
 
     const target = opts.litellmBaseUrl.replace(/\/$/, "") + request.url;
     try {
       const upstream = await undiciRequest(target, {
         method: request.method as any,
         headers,
-        body: request.body as Buffer | undefined,
+        body,
       });
 
-      reply.code(upstream.statusCode);
+      // Bypass Fastify's reply.send() body-inference for the response stream
+      // and pipe it through raw Node primitives instead. reply.send() has to
+      // guess how to handle whatever it's given (string/buffer/stream/object)
+      // and can end up re-chunking or otherwise not being a byte-transparent
+      // passthrough for a live SSE stream; hijacking the reply and piping
+      // upstream.body directly into the raw response guarantees we forward
+      // exactly what litellm sent, as it arrives.
+      reply.hijack();
       const hopByHop = new Set(["content-length", "transfer-encoding", "connection", "keep-alive", "upgrade"]);
+      const outHeaders: Record<string, string | string[]> = {};
       for (const [k, v] of Object.entries(upstream.headers)) {
         if (hopByHop.has(k.toLowerCase())) continue;
-        if (typeof v === "string" || Array.isArray(v)) reply.header(k, v as any);
+        if (typeof v === "string" || Array.isArray(v)) outHeaders[k] = v;
       }
-      reply.send(upstream.body);
+      reply.raw.writeHead(upstream.statusCode, outHeaders);
+      upstream.body.pipe(reply.raw);
+      upstream.body.on("error", () => reply.raw.destroy());
     } catch {
       reply.code(502).send({ error: "upstream request failed" });
     }
