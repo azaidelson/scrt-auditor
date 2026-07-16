@@ -348,4 +348,61 @@ describe("audit routes", () => {
     expect(res.statusCode).toBe(404);
     expect(res.json()).toEqual({ error: "report not ready" });
   });
+
+  it("GET /api/audits/:id/bundle.zip streams the bundle for the owner once the job completes, 404s for a non-owner", async () => {
+    const { app } = makeApp();
+    const cookieA = await registerUser(app, "a@example.com");
+    const cookieB = await registerUser(app, "b@example.com");
+    const created = await app.inject({
+      method: "POST",
+      url: "/api/audits",
+      headers: { cookie: cookieA },
+      payload: validBody,
+    });
+    const { id } = created.json();
+
+    await waitForStatus(app, cookieA, id);
+
+    const ownerRes = await app.inject({
+      method: "GET",
+      url: `/api/audits/${id}/bundle.zip`,
+      headers: { cookie: cookieA },
+    });
+    expect(ownerRes.statusCode).toBe(200);
+    expect(ownerRes.headers["content-type"]).toBe("application/zip");
+    expect(ownerRes.headers["content-disposition"]).toContain(`attachment; filename="audit-${id}-bundle.zip"`);
+    expect(ownerRes.rawPayload.subarray(0, 2).toString()).toBe("PK");
+
+    const nonOwnerRes = await app.inject({
+      method: "GET",
+      url: `/api/audits/${id}/bundle.zip`,
+      headers: { cookie: cookieB },
+    });
+    expect(nonOwnerRes.statusCode).toBe(404);
+  });
+
+  it("GET /api/audits/:id/bundle.zip 404s with 'bundle not ready' before the bundle exists", async () => {
+    const { app, db } = makeApp();
+    const cookie = await registerUser(app, "a@example.com");
+    const created = await app.inject({
+      method: "POST",
+      url: "/api/audits",
+      headers: { cookie },
+      payload: validBody,
+    });
+    const { id } = created.json();
+
+    // Force the row back to "no bundle yet" regardless of how far the
+    // in-process worker has already gotten, so this test deterministically
+    // covers the not-ready path.
+    db.prepare("UPDATE audits SET bundle_path=NULL WHERE id=?").run(id);
+
+    const res = await app.inject({
+      method: "GET",
+      url: `/api/audits/${id}/bundle.zip`,
+      headers: { cookie },
+    });
+    expect(res.statusCode).toBe(404);
+    expect(res.json()).toEqual({ error: "bundle not ready" });
+  });
 });

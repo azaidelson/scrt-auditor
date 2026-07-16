@@ -8,6 +8,10 @@ import { cloneRepo as defaultCloneRepo } from "./clone.js";
 import { runAudit as defaultRunAudit, type EngineProgress } from "./engine.js";
 import { renderReportHtml as defaultRenderReportHtml, type ReportData } from "../report/template.js";
 import { renderPdf as defaultRenderPdf } from "../report/pdf.js";
+import { buildManifest } from "../sign/manifest.js";
+import { makeSigner, type Signer } from "../sign/signer.js";
+import { verifySignature } from "../sign/ed25519.js";
+import { buildBundle } from "../sign/bundle.js";
 
 export interface JobSecrets {
   backend: Backend;
@@ -30,12 +34,14 @@ export interface WorkerDeps {
   runAudit?: typeof defaultRunAudit;
   renderReportHtml?: typeof defaultRenderReportHtml;
   renderPdf?: typeof defaultRenderPdf;
+  signer?: Signer;
 }
 
 export type WorkerProgressEvent =
   | EngineProgress
   | { type: "status"; status: string }
-  | { type: "rendering" };
+  | { type: "rendering" }
+  | { type: "signing" };
 
 /** Replaces every occurrence of the job's secrets in a message with `***`. */
 function redactSecrets(message: string, secrets: JobSecrets): string {
@@ -45,6 +51,32 @@ function redactSecrets(message: string, secrets: JobSecrets): string {
   return out;
 }
 
+/** Maps a model backend tier to the endpoint label recorded in the manifest. */
+function modelEndpointFor(model: ModelBackend): string {
+  switch (model) {
+    case "claude":
+      return "anthropic-api-via-litellm";
+    case "openai":
+      return "openai-api-via-litellm";
+    case "secretai":
+      return process.env.SECRETAI_API_BASE ?? "secretai";
+  }
+}
+
+/**
+ * Maps the engine's `"role:modelId"` agent strings into the manifest's
+ * `{role, modelId}` shape. Splits on the FIRST colon only (a role or modelId
+ * could itself contain one); falls back to the job's overall modelId when a
+ * string has no colon at all.
+ */
+function mapAgents(agents: string[], fallbackModelId: string): { role: string; modelId: string }[] {
+  return agents.map((entry) => {
+    const idx = entry.indexOf(":");
+    if (idx === -1) return { role: entry, modelId: fallbackModelId };
+    return { role: entry.slice(0, idx), modelId: entry.slice(idx + 1) };
+  });
+}
+
 export class AuditWorker {
   private readonly db: Db;
   private readonly workDir: string;
@@ -52,6 +84,7 @@ export class AuditWorker {
   private readonly runAudit: typeof defaultRunAudit;
   private readonly renderReportHtml: typeof defaultRenderReportHtml;
   private readonly renderPdf: typeof defaultRenderPdf;
+  private readonly signer: Signer;
   private readonly queue: AuditJob[] = [];
   private processing = false;
   private currentKey: { backend: Backend; key: string } | null = null;
@@ -64,6 +97,7 @@ export class AuditWorker {
     this.runAudit = deps.runAudit ?? defaultRunAudit;
     this.renderReportHtml = deps.renderReportHtml ?? defaultRenderReportHtml;
     this.renderPdf = deps.renderPdf ?? defaultRenderPdf;
+    this.signer = deps.signer ?? makeSigner();
     // Many audits may be watched concurrently (SSE subscribers etc.).
     this.emitter.setMaxListeners(0);
   }
@@ -143,12 +177,15 @@ export class AuditWorker {
 
       this.emit(job.auditId, { type: "rendering" });
 
+      const auditRow = this.db
+        .prepare("SELECT created_at FROM audits WHERE id=?")
+        .get(job.auditId) as { created_at?: string } | undefined;
+      const modelId = result.modelId ?? job.model;
+      const createdAt = auditRow?.created_at ?? now();
+
       let pdfPath: string;
+      let pdf: Buffer;
       try {
-        const auditRow = this.db
-          .prepare("SELECT created_at FROM audits WHERE id=?")
-          .get(job.auditId) as { created_at?: string } | undefined;
-        const modelId = result.modelId ?? job.model;
         const reportData: ReportData = {
           auditId: job.auditId,
           repo: job.repoUrl,
@@ -158,11 +195,11 @@ export class AuditWorker {
           modelId,
           auditorVersion: AUDITOR_VERSION,
           agents: result.agents,
-          createdAt: auditRow?.created_at ?? now(),
+          createdAt,
           findings: result.findings,
         };
         const html = this.renderReportHtml(reportData);
-        const pdf = await this.renderPdf(html);
+        pdf = await this.renderPdf(html);
 
         const reportsDir = join(this.workDir, "reports");
         mkdirSync(reportsDir, { recursive: true });
@@ -175,11 +212,46 @@ export class AuditWorker {
 
       this.db.prepare("UPDATE audits SET pdf_path=? WHERE id=?").run(pdfPath, job.auditId);
 
+      this.emit(job.auditId, { type: "signing" });
+
+      const { bytes } = buildManifest({
+        auditorVersion: AUDITOR_VERSION,
+        auditorImageDigest: process.env.AUDITOR_IMAGE_DIGEST ?? "unknown",
+        expectedMeasurementRef: process.env.EXPECTED_MEASUREMENT_REF ?? "unset",
+        pdf,
+        repo: job.repoUrl,
+        commit: cloned.commit,
+        prompt: job.prompt,
+        model: job.model,
+        modelId,
+        modelEndpoint: modelEndpointFor(job.model),
+        agents: mapAgents(result.agents, modelId),
+        createdAt,
+      });
+
+      const { signatureB64, publicKeyPem, quote } = await this.signer.sign(bytes);
+
+      // Fail-closed: a bundle is never delivered unless its signature
+      // verifies over the EXACT manifest bytes we're about to ship.
+      if (!verifySignature(bytes, signatureB64, publicKeyPem)) {
+        throw new Error("signature self-verification failed");
+      }
+
+      const zip = await buildBundle({ pdf, manifestBytes: bytes, signatureB64, publicKeyPem, quote });
+      const bundlesDir = join(this.workDir, "bundles");
+      mkdirSync(bundlesDir, { recursive: true });
+      const bundlePath = join(bundlesDir, `audit-${job.auditId}.zip`);
+      writeFileSync(bundlePath, zip);
+
+      this.db
+        .prepare("UPDATE audits SET manifest_json=?, signature=?, bundle_path=? WHERE id=?")
+        .run(bytes.toString("utf8"), signatureB64, bundlePath, job.auditId);
+
       this.db
         .prepare(
           "UPDATE audits SET findings_json=?, model_id=?, status='complete', finished_at=? WHERE id=?"
         )
-        .run(JSON.stringify(result.findings), result.modelId ?? job.model, now(), job.auditId);
+        .run(JSON.stringify(result.findings), modelId, now(), job.auditId);
     } catch (err) {
       finalStatus = "failed";
       try {
