@@ -47,4 +47,21 @@ describe("buildBundle / readBundle", () => {
 
     expect(zipBuffer.subarray(0, 4)).toEqual(PK_MAGIC);
   });
+
+  it("throws when the sum of entries' uncompressed sizes exceeds a small maxTotalBytes (zip-bomb guard)", async () => {
+    const parts = makeParts();
+    parts.manifestBytes = Buffer.alloc(2 * 1024, "a"); // 2KB manifest
+    const zipBuffer = await buildBundle(parts);
+
+    await expect(readBundle(zipBuffer, 100)).rejects.toThrow(/maximum decompressed size/);
+  });
+
+  it("still reads a normal bundle fine under the default maxTotalBytes cap", async () => {
+    const parts = makeParts();
+
+    const zipBuffer = await buildBundle(parts);
+    const readBack = await readBundle(zipBuffer);
+
+    expect(readBack.manifestBytes.equals(parts.manifestBytes)).toBe(true);
+  });
 });

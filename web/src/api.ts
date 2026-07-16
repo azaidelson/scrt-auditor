@@ -39,3 +39,144 @@ export async function me(): Promise<PublicUser | null> {
   if (!res.ok) throw new Error(`request failed (${res.status})`);
   return (await res.json()) as PublicUser;
 }
+
+export interface VerifyCheck {
+  id: string;
+  label: string;
+  status: "pass" | "fail" | "skipped";
+  detail: string;
+}
+
+export interface VerifyResult {
+  verified: boolean;
+  attested: boolean;
+  checks: VerifyCheck[];
+  manifest?: Record<string, unknown>;
+}
+
+/**
+ * Verifies a downloadable proof bundle (.zip) via the PUBLIC /api/verify endpoint.
+ * No session/credentials are needed — verification depends only on the bundle itself.
+ */
+export async function verifyBundle(file: File | Blob): Promise<VerifyResult> {
+  const res = await fetch("/api/verify", {
+    method: "POST",
+    headers: { "content-type": "application/zip" },
+    body: file,
+  });
+  if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(data.error ?? `request failed (${res.status})`);
+  }
+  return (await res.json()) as VerifyResult;
+}
+
+// ---------------------------------------------------------------------------
+// Audit API
+// ---------------------------------------------------------------------------
+
+export type AuditStatus = "queued" | "running" | "complete" | "failed";
+
+export interface AuditSummary {
+  id: number;
+  repo: string;
+  model: string;
+  status: AuditStatus;
+  createdAt?: string;
+  finishedAt?: string;
+}
+
+export interface AuditDetail extends AuditSummary {
+  commitHash?: string;
+  error?: string;
+}
+
+export interface Finding {
+  id: string;
+  severity: string;
+  title: string;
+  location: string;
+  description: string;
+  recommendation: string;
+  discoveredBy: string;
+}
+
+interface AuditSummaryRow {
+  id: number;
+  repo: string;
+  model: string;
+  status: AuditStatus;
+  created_at?: string | null;
+  finished_at?: string | null;
+}
+
+interface AuditDetailRow extends AuditSummaryRow {
+  commit_hash?: string | null;
+  error?: string | null;
+}
+
+function toAuditSummary(row: AuditSummaryRow): AuditSummary {
+  return {
+    id: row.id,
+    repo: row.repo,
+    model: row.model,
+    status: row.status,
+    createdAt: row.created_at ?? undefined,
+    finishedAt: row.finished_at ?? undefined,
+  };
+}
+
+function toAuditDetail(row: AuditDetailRow): AuditDetail {
+  return {
+    ...toAuditSummary(row),
+    commitHash: row.commit_hash ?? undefined,
+    error: row.error ?? undefined,
+  };
+}
+
+async function getJsonOrThrow<T>(res: Response): Promise<T> {
+  if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(data.error ?? `request failed (${res.status})`);
+  }
+  return (await res.json()) as T;
+}
+
+export async function createAudit(input: {
+  repoUrl: string;
+  model: string;
+  apiKey: string;
+  prompt: string;
+  githubToken?: string;
+}): Promise<{ id: number }> {
+  return getJsonOrThrow(await post("/api/audits", input));
+}
+
+export async function listAudits(): Promise<AuditSummary[]> {
+  const res = await fetch("/api/audits", { credentials: "include" });
+  const rows = await getJsonOrThrow<AuditSummaryRow[]>(res);
+  return rows.map(toAuditSummary);
+}
+
+export async function getAudit(id: number): Promise<AuditDetail> {
+  const res = await fetch(`/api/audits/${id}`, { credentials: "include" });
+  const row = await getJsonOrThrow<AuditDetailRow>(res);
+  return toAuditDetail(row);
+}
+
+export async function getFindings(id: number): Promise<{ findings: Finding[] }> {
+  const res = await fetch(`/api/audits/${id}/findings`, { credentials: "include" });
+  return getJsonOrThrow<{ findings: Finding[] }>(res);
+}
+
+export function auditEventsUrl(id: number): string {
+  return `/api/audits/${id}/events`;
+}
+
+export function reportPdfUrl(id: number): string {
+  return `/api/audits/${id}/report.pdf`;
+}
+
+export function bundleZipUrl(id: number): string {
+  return `/api/audits/${id}/bundle.zip`;
+}

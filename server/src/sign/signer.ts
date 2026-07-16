@@ -5,7 +5,11 @@ import { generateKeyPair, signMessage } from "./ed25519.js";
 const DEFAULT_SIGNING_URL = "http://172.17.0.1:49153/sign";
 const DEFAULT_PUBKEY_PATH = "/app/data/pubkey.pem";
 const DEFAULT_QUOTE_PATH = "/app/data/quote.txt";
-const LOCAL_DEV_QUOTE = "LOCAL-DEV-NO-ATTESTATION";
+
+/** Sentinel quote value used by `LocalSigner` when there's no real TEE
+ * attestation available (dev/test). Shared with the verify flow so both
+ * sides agree on what "no attestation" looks like. */
+export const DEV_QUOTE = "LOCAL-DEV-NO-ATTESTATION";
 
 export interface SignResult {
   signatureB64: string;
@@ -36,7 +40,7 @@ export class LocalSigner implements Signer {
       this.publicKeyPem = generated.publicKeyPem;
       this.privateKeyPem = generated.privateKeyPem;
     }
-    this.quote = opts?.quote ?? LOCAL_DEV_QUOTE;
+    this.quote = opts?.quote ?? DEV_QUOTE;
   }
 
   async sign(bytes: Buffer): Promise<SignResult> {

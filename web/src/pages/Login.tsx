@@ -1,32 +1,79 @@
 import { useState } from "react";
+import type { FormEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { login, type PublicUser } from "../api.js";
+import { Card } from "../ui/Card.js";
+import { Field } from "../ui/Field.js";
+import { Input } from "../ui/Input.js";
+import { Button } from "../ui/Button.js";
+import { ShieldIcon } from "../ui/icons.js";
 
 export function Login({ onAuthed }: { onAuthed: (u: PublicUser) => void }) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
   const nav = useNavigate();
 
-  async function submit(e: React.FormEvent) {
+  async function submit(e: FormEvent) {
     e.preventDefault();
     setError(null);
+    setSubmitting(true);
     try {
       onAuthed(await login(email, password));
       nav("/");
     } catch (err) {
       setError((err as Error).message);
+    } finally {
+      setSubmitting(false);
     }
   }
 
   return (
-    <form onSubmit={submit}>
-      <h2>Log in</h2>
-      {error && <p style={{ color: "crimson" }}>{error}</p>}
-      <input placeholder="Email" value={email} onChange={(e) => setEmail(e.target.value)} />
-      <input type="password" placeholder="Password" value={password} onChange={(e) => setPassword(e.target.value)} />
-      <button type="submit">Log in</button>
-      <p>No account? <Link to="/register">Register</Link></p>
-    </form>
+    <div className="u-centered-page">
+      <Card style={{ width: "100%", maxWidth: 400 }}>
+        <div className="u-row" style={{ marginBottom: "1.5rem" }}>
+          <ShieldIcon style={{ color: "var(--accent)" }} />
+          <strong>SCRT Auditor</strong>
+        </div>
+        <h2>Log in</h2>
+        <form onSubmit={submit} className="u-stack" noValidate>
+          <Field label="Email">
+            {(props) => (
+              <Input
+                {...props}
+                type="email"
+                autoComplete="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                required
+              />
+            )}
+          </Field>
+          <Field label="Password">
+            {(props) => (
+              <Input
+                {...props}
+                type="password"
+                autoComplete="current-password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                required
+              />
+            )}
+          </Field>
+          {error && <p className="ui-field__error">{error}</p>}
+          <Button type="submit" loading={submitting} style={{ width: "100%" }}>
+            Log in
+          </Button>
+        </form>
+        <p className="u-text-sm" style={{ marginTop: "1.5rem" }}>
+          No account? <Link to="/register">Register</Link>
+        </p>
+        <p className="u-text-sm">
+          <Link to="/verify">Verify a report bundle</Link>
+        </p>
+      </Card>
+    </div>
   );
 }
