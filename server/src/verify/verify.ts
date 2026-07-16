@@ -3,6 +3,7 @@ import { manifestSchema } from "@auditor/shared";
 import { readBundle } from "../sign/bundle.js";
 import { verifySignature, publicKeyRawHex } from "../sign/ed25519.js";
 import { sha256Hex } from "../sign/manifest.js";
+import { DEV_QUOTE } from "../sign/signer.js";
 
 export type CheckStatus = "pass" | "fail" | "skipped";
 
@@ -20,7 +21,6 @@ export interface VerifyResult {
   manifest?: Manifest;
 }
 
-const LOCAL_DEV_QUOTE = "LOCAL-DEV-NO-ATTESTATION";
 const CHECK_LABELS: Record<VerifyCheck["id"], string> = {
   attestation: "Attestation genuine",
   measurement: "Auditor build match",
@@ -36,7 +36,7 @@ function check(id: VerifyCheck["id"], status: CheckStatus, detail: string): Veri
 /** A bundle whose quote is not the literal dev placeholder is treated as "real" for
  * the purposes of deciding whether to run the (dev/demo) key-binding substring check. */
 function isDevPlaceholderQuote(quote: string): boolean {
-  return quote.trim() === LOCAL_DEV_QUOTE;
+  return quote.trim() === DEV_QUOTE;
 }
 
 function allFailResult(detail: string): VerifyResult {
@@ -70,12 +70,14 @@ function quoteEmbedsKey(quote: string, publicKeyPem: string): boolean {
  */
 export async function verifyBundle(
   zip: Buffer,
-  opts?: { expectedMeasurementRef?: string },
+  opts?: { expectedMeasurementRef?: string; maxTotalBytes?: number },
 ): Promise<VerifyResult> {
   let bundle;
   try {
-    bundle = await readBundle(zip);
+    bundle = await readBundle(zip, opts?.maxTotalBytes);
   } catch {
+    // Covers both a malformed/incomplete zip and a bundle whose declared
+    // decompressed size exceeds the cap (zip-bomb guard) — both fail closed.
     return allFailResult("malformed or incomplete bundle");
   }
 
@@ -121,7 +123,7 @@ export async function verifyBundle(
       "key-binding",
       embedsKey ? "pass" : "fail",
       embedsKey
-        ? "attestation quote report_data embeds the ed25519 public key"
+        ? "public key found in attestation quote report_data (full DCAP/PCCS validation runs in the deployed verifier)"
         : "public key not found in attestation quote report_data",
     );
   }

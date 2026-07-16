@@ -152,6 +152,20 @@ describe("verifyBundle", () => {
     expect(checkById(result, "key-binding").status).toBe("pass");
   });
 
+  it("returns an all-fail result without throwing when the bundle exceeds the decompressed-size cap (zip-bomb guard)", async () => {
+    const pdf = Buffer.from("%PDF-1.4 real report content", "utf8");
+    const { zip } = await makeSignedBundle(pdf);
+
+    const result = await verifyBundle(zip, { maxTotalBytes: 10 });
+
+    expect(result.verified).toBe(false);
+    expect(result.attested).toBe(false);
+    expect(result.manifest).toBeUndefined();
+    for (const check of result.checks) {
+      expect(check.status).toBe("fail");
+    }
+  });
+
   it("fails key-binding when a real-looking quote does NOT embed the public key", async () => {
     const pdf = Buffer.from("%PDF-1.4 content", "utf8");
     const signer = new LocalSigner();
