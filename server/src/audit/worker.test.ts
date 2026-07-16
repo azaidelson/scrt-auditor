@@ -208,4 +208,33 @@ describe("AuditWorker", () => {
     expect(events.some((e) => e.type === "status" && e.status === "complete")).toBe(true);
     unsubscribe();
   });
+
+  it("a throwing onProgress listener does not wedge the serial queue", async () => {
+    const { db, auditId: id1 } = setupDb();
+    const id2 = insertAudit(db);
+    const workDir = tmpDir("worker-workdir-");
+    const cloneRepo = vi.fn(async () => ({ dir: tmpDir("worker-clone-"), commit: "c" }));
+    const runAudit = vi.fn(async (opts: any) => {
+      opts.onProgress?.({ type: "done" });
+      return { findings: [], agents: [], costUsd: 0, rawResult: "[]" };
+    });
+    const worker = new AuditWorker({ db, workDir, cloneRepo: cloneRepo as any, runAudit: runAudit as any });
+
+    worker.onProgress(id1, () => {
+      throw new Error("subscriber blew up");
+    });
+    worker.onProgress(id2, () => {
+      throw new Error("subscriber blew up");
+    });
+
+    worker.enqueue(baseJob({ auditId: id1 }));
+    worker.enqueue(baseJob({ auditId: id2 }));
+
+    const row1 = await waitForStatus(db, id1);
+    const row2 = await waitForStatus(db, id2);
+
+    expect(["complete", "failed"]).toContain(row1.status);
+    expect(["complete", "failed"]).toContain(row2.status);
+    expect(worker.getCurrentJobKey()).toBeNull();
+  });
 });

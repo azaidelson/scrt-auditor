@@ -73,7 +73,12 @@ export class AuditWorker {
   }
 
   private emit(auditId: number, ev: WorkerProgressEvent): void {
-    this.emitter.emit(AuditWorker.eventName(auditId), ev);
+    try {
+      this.emitter.emit(AuditWorker.eventName(auditId), ev);
+    } catch {
+      // A throwing progress listener (e.g. a broken SSE subscriber) must not
+      // abort the running job or wedge the serial queue.
+    }
   }
 
   enqueue(job: AuditJob): void {
@@ -90,8 +95,13 @@ export class AuditWorker {
       return;
     }
     this.processing = true;
-    await this.runJob(job);
-    void this.processNext();
+    try {
+      await this.runJob(job);
+    } finally {
+      // Whatever runJob did - succeed, fail, or (in principle) reject -
+      // the next queued job must still get a chance to run.
+      void this.processNext();
+    }
   }
 
   private async runJob(job: AuditJob): Promise<void> {
@@ -126,11 +136,17 @@ export class AuditWorker {
         .run(JSON.stringify(result.findings), job.model, now(), job.auditId);
     } catch (err) {
       finalStatus = "failed";
-      const rawMessage = err instanceof Error ? err.message : String(err);
-      const message = redactSecrets(rawMessage, job.secrets);
-      this.db
-        .prepare("UPDATE audits SET status='failed', error=?, finished_at=? WHERE id=?")
-        .run(message, now(), job.auditId);
+      try {
+        const rawMessage = err instanceof Error ? err.message : String(err);
+        const message = redactSecrets(rawMessage, job.secrets);
+        this.db
+          .prepare("UPDATE audits SET status='failed', error=?, finished_at=? WHERE id=?")
+          .run(message, now(), job.auditId);
+      } catch {
+        // Best-effort: even if persisting the failure itself throws (e.g. a
+        // transient SQLITE_BUSY), runJob must still reach its finally block
+        // instead of rejecting and wedging the queue.
+      }
     } finally {
       // Scrub the in-memory secret the instant the job is done, whatever the outcome.
       this.currentKey = null;

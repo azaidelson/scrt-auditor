@@ -135,6 +135,30 @@ describe("audit routes", () => {
     expect(columns.join(",")).not.toMatch(/apiKey|api_key|githubToken|github_token/i);
   });
 
+  it("POST /api/audits rejects non-claude backends with a clear 400, but claude still 201s", async () => {
+    const { app } = makeApp();
+    const cookie = await registerUser(app, "a@example.com");
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/audits",
+      headers: { cookie },
+      payload: { ...validBody, model: "openai" },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toEqual({
+      error: "Only the 'claude' backend is supported in this version; OpenAI and SecretAI are coming soon.",
+    });
+
+    const claudeRes = await app.inject({
+      method: "POST",
+      url: "/api/audits",
+      headers: { cookie },
+      payload: { ...validBody, model: "claude" },
+    });
+    expect(claudeRes.statusCode).toBe(201);
+  });
+
   it("POST /api/audits with an invalid body (bad model) 400s", async () => {
     const { app } = makeApp();
     const cookie = await registerUser(app, "a@example.com");

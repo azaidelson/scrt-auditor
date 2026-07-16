@@ -38,6 +38,11 @@ export function registerAuditRoutes(app: FastifyInstance, deps: AuditRoutesDeps)
     const parsed = auditRequestSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: "invalid audit request" });
     const { repoUrl, model, apiKey, prompt, githubToken } = parsed.data;
+    if (model !== "claude") {
+      return reply.code(400).send({
+        error: "Only the 'claude' backend is supported in this version; OpenAI and SecretAI are coming soon.",
+      });
+    }
     const userId = request.user!.userId;
 
     const createdAt = new Date().toISOString();
@@ -108,21 +113,30 @@ export function registerAuditRoutes(app: FastifyInstance, deps: AuditRoutesDeps)
       reply.raw.write(`data: ${JSON.stringify(ev)}\n\n`);
     };
 
-    send({ type: "status", status: row.status });
-
-    if (row.status === "complete" || row.status === "failed") {
+    let closed = false;
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      unsub();
       reply.raw.end();
-      return;
-    }
+    };
 
+    // Subscribe BEFORE re-checking status: if the job reaches a terminal
+    // state in the gap between the ownership read above and here, the
+    // terminal status event still arrives through this listener instead of
+    // the stream (and this handler) hanging open forever.
     const unsub = worker.onProgress(id, (ev: WorkerProgressEvent) => {
       send(ev);
       if (ev.type === "status" && (ev.status === "complete" || ev.status === "failed")) {
-        unsub();
-        reply.raw.end();
+        close();
       }
     });
-
     request.raw.on("close", unsub);
+
+    const current = getOwnedAudit(db, id, request.user!.userId) ?? row;
+    send({ type: "status", status: current.status });
+    if (current.status === "complete" || current.status === "failed") {
+      close();
+    }
   });
 }

@@ -119,6 +119,17 @@ export function buildShim(opts: ShimOpts): FastifyInstance {
       reply.raw.writeHead(upstream.statusCode, outHeaders);
       upstream.body.pipe(reply.raw);
       upstream.body.on("error", () => reply.raw.destroy());
+      // If the downstream client (the Agent SDK) disconnects mid-stream, stop
+      // reading from litellm too - otherwise the upstream socket (and the
+      // litellm worker serving it) is held open indefinitely for a response
+      // nobody is listening for anymore.
+      reply.raw.on("close", () => {
+        try {
+          upstream.body.destroy();
+        } catch {
+          /* best-effort */
+        }
+      });
     } catch {
       reply.code(502).send({ error: "upstream request failed" });
     }

@@ -96,6 +96,45 @@ describe("parseFindings", () => {
     expect(findings[0].id).toBe("F1");
   });
 
+  it("does not truncate the array when a finding's description contains brackets", () => {
+    const raw = JSON.stringify([
+      {
+        severity: "medium",
+        title: "Unsafe deserialization",
+        location: "parse.js:5",
+        description: 'see array [1, 2, 3] and object {a:1} for the shape being parsed unsafely',
+        recommendation: "validate input",
+      },
+      {
+        severity: "high",
+        title: "Second finding after the bracketed text",
+        location: "other.js:9",
+        description: "a real issue that must still be parsed",
+        recommendation: "fix it",
+      },
+    ]);
+    const findings = parseFindings(raw, "security-auditor");
+    expect(findings).toHaveLength(2);
+    expect(findings[0].title).toBe("Unsafe deserialization");
+    expect(findings[1].title).toBe("Second finding after the bracketed text");
+    expect(findings[1].id).toBe("F2");
+  });
+
+  it("parses a finding whose location contains brackets, e.g. arr[0]", () => {
+    const raw = JSON.stringify([
+      {
+        severity: "low",
+        title: "Off-by-one",
+        location: "arr[0]",
+        description: "index handling",
+        recommendation: "bounds-check",
+      },
+    ]);
+    const findings = parseFindings(raw, "security-auditor");
+    expect(findings).toHaveLength(1);
+    expect(findings[0].location).toBe("arr[0]");
+  });
+
   it("returns [] when no array is present", () => {
     expect(parseFindings("I found nothing of note.", "security-auditor")).toEqual([]);
     expect(parseFindings("", "security-auditor")).toEqual([]);

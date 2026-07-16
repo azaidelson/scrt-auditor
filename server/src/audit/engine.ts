@@ -87,7 +87,11 @@ export function parseFindings(rawResult: string, discoveredBy: string): Finding[
 
 /**
  * Strips ```json fences (or bare ``` fences) if present, then finds the
- * outermost JSON array `[...]` in the text. Returns null if no array is found.
+ * outermost JSON array `[...]` in the text. Tracks bracket depth while
+ * ignoring brackets that appear inside JSON string literals (e.g. a
+ * finding's `description` mentioning "array [1, 2, 3]"), so those don't
+ * prematurely close the array and truncate later findings. Returns null if
+ * no balanced array is found.
  */
 function extractJsonArrayText(text: string): string | null {
   const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
@@ -97,10 +101,24 @@ function extractJsonArrayText(text: string): string | null {
   if (start === -1) return null;
 
   let depth = 0;
+  let inString = false;
   for (let i = start; i < searchIn.length; i++) {
     const ch = searchIn[i];
-    if (ch === "[") depth++;
-    else if (ch === "]") {
+
+    if (inString) {
+      if (ch === "\\") {
+        i++; // skip the escaped character - it can't end the string or be a bracket
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "[") {
+      depth++;
+    } else if (ch === "]") {
       depth--;
       if (depth === 0) {
         return searchIn.slice(start, i + 1);
