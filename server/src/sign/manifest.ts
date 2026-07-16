@@ -25,10 +25,12 @@ function stableStringify(value: unknown): string {
     return `[${value.map((item) => stableStringify(item)).join(",")}]`;
   }
   const keys = Object.keys(value as Record<string, unknown>).sort();
-  const entries = keys.map((key) => {
-    const v = (value as Record<string, unknown>)[key];
-    return `${JSON.stringify(key)}:${stableStringify(v)}`;
-  });
+  const entries = keys
+    .filter((key) => (value as Record<string, unknown>)[key] !== undefined)
+    .map((key) => {
+      const v = (value as Record<string, unknown>)[key];
+      return `${JSON.stringify(key)}:${stableStringify(v)}`;
+    });
   return `{${entries.join(",")}}`;
 }
 

@@ -33,6 +33,13 @@ describe("canonicalize", () => {
     const parsed = JSON.parse(bytes.toString("utf8"));
     expect(parsed).toEqual(original);
   });
+
+  it("skips keys with undefined values, matching JSON.stringify semantics", () => {
+    const bytes = canonicalize({ a: 1, b: undefined, c: 3 });
+    expect(bytes.equals(Buffer.from('{"a":1,"c":3}'))).toBe(true);
+    const parsed = JSON.parse(bytes.toString("utf8"));
+    expect(parsed).toEqual({ a: 1, c: 3 });
+  });
 });
 
 describe("buildManifest", () => {
