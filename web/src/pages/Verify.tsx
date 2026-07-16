@@ -12,6 +12,12 @@ const STATUS_ICON: Record<string, { Icon: typeof CheckCircleIcon; color: string 
   skipped: { Icon: MinusCircleIcon, color: "var(--fg-muted)" },
 };
 
+const STATUS_ARIA_LABEL: Record<string, string> = {
+  pass: "Passed",
+  fail: "Failed",
+  skipped: "Skipped",
+};
+
 export function Verify() {
   const [file, setFile] = useState<File | null>(null);
   const [loading, setLoading] = useState(false);
@@ -35,9 +41,9 @@ export function Verify() {
 
   return (
     <div className="u-centered-page">
-      <Card style={{ width: "100%", maxWidth: 560 }}>
-        <div className="u-row" style={{ marginBottom: "1.5rem" }}>
-          <ShieldIcon style={{ color: "var(--accent)" }} />
+      <Card className="enter" style={{ width: "100%", maxWidth: 560 }}>
+        <div className="ui-auth-brand">
+          <ShieldIcon width={28} height={28} />
           <strong>SCRT Auditor</strong>
         </div>
 
@@ -79,47 +85,51 @@ export function Verify() {
         )}
 
         {result && (
-          <div style={{ marginTop: "1.5rem" }}>
-            <div
-              className="u-row"
-              style={{
-                padding: "1rem",
-                borderRadius: "var(--radius-md)",
-                marginBottom: "1rem",
-                background: result.verified ? "rgba(34, 197, 94, 0.12)" : "rgba(239, 68, 68, 0.12)",
-                border: `1px solid ${result.verified ? "var(--accent)" : "var(--danger)"}`,
-              }}
-            >
-              {result.verified ? (
-                <CheckCircleIcon style={{ color: "var(--accent)" }} />
-              ) : (
-                <XCircleIcon style={{ color: "var(--danger)" }} />
-              )}
-              <strong style={{ color: result.verified ? "var(--accent)" : "var(--danger)" }}>
-                {result.verified ? "Verified" : "Not verified"}
-              </strong>
+          <div className="enter" style={{ marginTop: "1.5rem" }}>
+            <div className={`ui-verify-banner ${result.verified ? "ui-verify-banner--verified" : "ui-verify-banner--failed"}`}>
+              <span className="ui-verify-banner__icon">
+                {result.verified ? (
+                  <CheckCircleIcon width={36} height={36} />
+                ) : (
+                  <XCircleIcon width={36} height={36} />
+                )}
+              </span>
+              <div>
+                <p className="ui-verify-banner__title">{result.verified ? "Verified" : "Not verified"}</p>
+                <p className="ui-verify-banner__subtitle">
+                  {result.attested
+                    ? "Attested — produced in the expected TEE"
+                    : "Signature and integrity verified; TEE attestation not checked in this environment."}
+                </p>
+              </div>
             </div>
 
-            <p className="u-text-sm" style={{ color: result.attested ? "var(--accent)" : "var(--fg-muted)" }}>
-              {result.attested
-                ? "Attested — produced in the expected TEE"
-                : "Signature and integrity verified; TEE attestation not checked in this environment."}
-            </p>
-
-            <ul style={{ listStyle: "none", padding: 0, marginTop: "1rem" }} className="u-stack">
+            <ul style={{ listStyle: "none", padding: 0, marginTop: "1.25rem" }} className="enter-stagger">
               {result.checks.map((c) => {
                 const { Icon, color } = STATUS_ICON[c.status] ?? { Icon: MinusCircleIcon, color: "var(--fg-muted)" };
                 return (
-                  <li key={c.id} className="u-row" style={{ alignItems: "flex-start" }}>
-                    <Icon style={{ color, flex: "none", marginTop: 2 }} />
+                  <li key={c.id} className="ui-verify-check">
+                    <Icon
+                      className="ui-verify-check__icon"
+                      style={{ color }}
+                      role="img"
+                      aria-hidden={false}
+                      aria-label={STATUS_ARIA_LABEL[c.status] ?? c.status}
+                    />
                     <div>
-                      <div style={{ color: "var(--fg)", fontWeight: 600 }}>{c.label}</div>
-                      <div className="u-text-sm u-muted">{c.detail}</div>
+                      <div className="ui-verify-check__label">{c.label}</div>
+                      <div className="ui-verify-check__detail">{c.detail}</div>
                     </div>
                   </li>
                 );
               })}
             </ul>
+
+            <p className="ui-verify-legend">
+              All five checks must pass for a bundle to verify successfully. "Attested" means the report was
+              produced by auditor code running inside a genuine, measured Trusted Execution Environment — not just
+              that the file hasn't been tampered with.
+            </p>
           </div>
         )}
 

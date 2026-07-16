@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Link } from "react-router-dom";
+import { Link, NavLink } from "react-router-dom";
 import { ShieldIcon, LogOutIcon } from "./icons.js";
 import { Button } from "./Button.js";
 
@@ -29,9 +29,14 @@ export function AppShell({ children, user, onLogout, navLinks = [] }: AppShellPr
           {navLinks.length > 0 && (
             <nav className="ui-shell-nav">
               {navLinks.map((link) => (
-                <Link key={link.to} to={link.to}>
+                <NavLink
+                  key={link.to}
+                  to={link.to}
+                  end={link.to === "/"}
+                  className={({ isActive }) => (isActive ? "active" : undefined)}
+                >
                   {link.label}
-                </Link>
+                </NavLink>
               ))}
             </nav>
           )}

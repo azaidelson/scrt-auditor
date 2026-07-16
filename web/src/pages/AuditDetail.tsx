@@ -24,6 +24,14 @@ const NAV_LINKS = [
 
 const SEVERITY_ORDER = ["critical", "high", "medium", "low", "info"] as const;
 
+const SEVERITY_BORDER_COLOR: Record<string, string> = {
+  critical: "var(--danger)",
+  high: "var(--warn)",
+  medium: "var(--info)",
+  low: "var(--fg-muted)",
+  info: "var(--fg-muted)",
+};
+
 interface ProgressEvent {
   type: string;
   detail?: string;
@@ -72,6 +80,12 @@ export function AuditDetail({ user, onLogout }: { user: PublicUser; onLogout: ()
   const [log, setLog] = useState<LogLine[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const logIdRef = useRef(0);
+  const logRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const el = logRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [log]);
 
   useEffect(() => {
     let cancelled = false;
@@ -159,7 +173,7 @@ export function AuditDetail({ user, onLogout }: { user: PublicUser; onLogout: ()
 
       {audit && (
         <div className="u-stack">
-          <Card>
+          <Card className="enter">
             <div className="u-row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.75rem" }}>
               <div style={{ minWidth: 0 }}>
                 <div style={{ fontFamily: "monospace", fontSize: "1.05rem", color: "var(--fg)" }}>{audit.repo}</div>
@@ -182,29 +196,19 @@ export function AuditDetail({ user, onLogout }: { user: PublicUser; onLogout: ()
           </Card>
 
           {(audit.status === "queued" || audit.status === "running") && (
-            <Card>
+            <Card className="enter">
               <div className="u-row u-muted" style={{ marginBottom: "1rem" }}>
+                <span className="ui-status-dot ui-status-dot--live" aria-hidden="true" />
                 <Spinner size={18} />
                 <span>Agents are reviewing the code…</span>
               </div>
-              <div
-                style={{
-                  fontFamily: "monospace",
-                  fontSize: "0.85rem",
-                  background: "var(--surface)",
-                  border: "1px solid var(--border)",
-                  borderRadius: "var(--radius-md)",
-                  padding: "0.85rem",
-                  maxHeight: 320,
-                  overflowY: "auto",
-                }}
-              >
+              <div className="ui-log" ref={logRef}>
                 {log.length === 0 ? (
                   <div className="u-muted">Waiting for progress…</div>
                 ) : (
                   log.map((line) => (
-                    <div key={line.id}>
-                      <span className="u-muted">[{line.time}]</span> {line.text}
+                    <div key={line.id} className="ui-log__line">
+                      <span className="ui-log__time">[{line.time}]</span> {line.text}
                     </div>
                   ))
                 )}
@@ -213,7 +217,7 @@ export function AuditDetail({ user, onLogout }: { user: PublicUser; onLogout: ()
           )}
 
           {audit.status === "failed" && (
-            <Card style={{ borderColor: "var(--danger)" }}>
+            <Card className="enter" style={{ borderColor: "var(--danger)" }}>
               <h3 style={{ color: "var(--danger)" }}>Audit failed</h3>
               <p>{audit.error ?? "An unknown error occurred."}</p>
             </Card>
@@ -221,12 +225,12 @@ export function AuditDetail({ user, onLogout }: { user: PublicUser; onLogout: ()
 
           {audit.status === "complete" && (
             <>
-              <Card>
+              <Card className="enter">
                 <h3>Summary</h3>
                 {severityCounts.length === 0 ? (
                   <p className="u-muted">No findings reported.</p>
                 ) : (
-                  <div className="u-row" style={{ flexWrap: "wrap" }}>
+                  <div className="ui-severity-bar">
                     {severityCounts.map((s) => (
                       <Badge key={s.severity} status={s.severity}>
                         {s.count} {s.severity}
@@ -236,11 +240,13 @@ export function AuditDetail({ user, onLogout }: { user: PublicUser; onLogout: ()
                 )}
               </Card>
 
-              <Card>
+              <Card className="enter">
                 <h3>Downloads</h3>
                 <div className="u-row" style={{ flexWrap: "wrap" }}>
-                  <Button onClick={() => window.open(reportPdfUrl(audit.id), "_blank")}>Download PDF report</Button>
-                  <Button variant="secondary" onClick={() => window.open(bundleZipUrl(audit.id), "_blank")}>
+                  <Button size="lg" onClick={() => window.open(reportPdfUrl(audit.id), "_blank")}>
+                    Download PDF report
+                  </Button>
+                  <Button size="lg" variant="secondary" onClick={() => window.open(bundleZipUrl(audit.id), "_blank")}>
                     Download signed bundle (.zip)
                   </Button>
                 </div>
@@ -249,19 +255,26 @@ export function AuditDetail({ user, onLogout }: { user: PublicUser; onLogout: ()
                 </p>
               </Card>
 
-              <div className="u-stack">
+              <div className="u-stack enter-stagger">
                 {(findings ?? []).length === 0 && (
                   <Card>
                     <p className="u-muted">No findings to display.</p>
                   </Card>
                 )}
                 {(findings ?? []).map((f) => (
-                  <Card key={f.id}>
+                  <Card
+                    key={f.id}
+                    className="ui-finding-card"
+                    style={{ borderLeftColor: SEVERITY_BORDER_COLOR[f.severity] ?? "var(--fg-muted)" }}
+                  >
                     <div className="u-row">
                       <Badge status={f.severity as BadgeStatus} />
                       <strong style={{ color: "var(--fg)" }}>{f.title}</strong>
                     </div>
-                    <div className="u-text-sm u-muted" style={{ fontFamily: "monospace", marginTop: "0.5rem" }}>
+                    <div
+                      className="u-text-sm u-muted"
+                      style={{ fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace", marginTop: "0.5rem" }}
+                    >
                       {f.location}
                     </div>
                     <p style={{ marginTop: "0.75rem" }}>{f.description}</p>

@@ -31,11 +31,12 @@ export function Register({ onAuthed }: { onAuthed: (u: PublicUser) => void }) {
 
   return (
     <div className="u-centered-page">
-      <Card style={{ width: "100%", maxWidth: 400 }}>
-        <div className="u-row" style={{ marginBottom: "1.5rem" }}>
-          <ShieldIcon style={{ color: "var(--accent)" }} />
+      <Card className="enter" style={{ width: "100%", maxWidth: 400 }}>
+        <div className="ui-auth-brand">
+          <ShieldIcon width={28} height={28} />
           <strong>SCRT Auditor</strong>
         </div>
+        <p className="ui-auth-tagline">AI code audits, cryptographically proven inside a TEE.</p>
         <h2>Register</h2>
         <form onSubmit={submit} className="u-stack" noValidate>
           <Field label="Email">

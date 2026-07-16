@@ -66,22 +66,22 @@ export function Dashboard({ user, onLogout }: { user: PublicUser; onLogout: () =
       )}
 
       {sorted && sorted.length === 0 && (
-        <Card>
-          <p>No audits yet — start your first one.</p>
+        <Card className="enter" style={{ textAlign: "center", padding: "var(--space-2xl) var(--space-xl)" }}>
+          <p style={{ marginBottom: "var(--space-lg)" }}>No audits yet — start your first one.</p>
           <Button onClick={() => nav("/audits/new")}>New audit</Button>
         </Card>
       )}
 
       {sorted && sorted.length > 0 && (
-        <div className="u-stack">
+        <div className="u-stack enter-stagger">
           {sorted.map((a) => (
             <Link key={a.id} to={`/audits/${a.id}`} style={{ textDecoration: "none" }}>
-              <Card style={{ cursor: "pointer" }}>
+              <Card className="ui-card--interactive">
                 <div className="u-row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.5rem" }}>
                   <div style={{ minWidth: 0 }}>
                     <div
                       style={{
-                        fontFamily: "monospace",
+                        fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
                         color: "var(--fg)",
                         overflow: "hidden",
                         textOverflow: "ellipsis",
