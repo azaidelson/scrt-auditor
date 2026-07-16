@@ -21,6 +21,11 @@ async function main() {
   // Route the Agent SDK's model calls through the shim so the real API key never
   // reaches the SDK process directly.
   process.env.ANTHROPIC_BASE_URL = shimAddr;
+  // The SDK does a local "am I logged in?" check and refuses to run without a credential
+  // present, even though the REAL per-job key is injected downstream by the shim. Provide a
+  // static non-empty gateway token purely to satisfy that check: the shim strips inbound
+  // authorization/x-api-key headers, so this placeholder never reaches LiteLLM or the model.
+  process.env.ANTHROPIC_AUTH_TOKEN = "scrt-auditor-gateway";
 
   const app = buildApp({
     db,
