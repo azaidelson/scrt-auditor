@@ -4,6 +4,8 @@ import { me, type PublicUser } from "./api.js";
 import { Login } from "./pages/Login.js";
 import { Register } from "./pages/Register.js";
 import { Dashboard } from "./pages/Dashboard.js";
+import { NewAudit } from "./pages/NewAudit.js";
+import { AuditDetail } from "./pages/AuditDetail.js";
 import { Verify } from "./pages/Verify.js";
 import { Spinner } from "./ui/Spinner.js";
 
@@ -32,6 +34,14 @@ export function App() {
       <Route
         path="/"
         element={user ? <Dashboard user={user} onLogout={() => setUser(null)} /> : <Navigate to="/login" />}
+      />
+      <Route
+        path="/audits/new"
+        element={user ? <NewAudit user={user} onLogout={() => setUser(null)} /> : <Navigate to="/login" />}
+      />
+      <Route
+        path="/audits/:id"
+        element={user ? <AuditDetail user={user} onLogout={() => setUser(null)} /> : <Navigate to="/login" />}
       />
       <Route path="*" element={<Navigate to="/" />} />
     </Routes>
