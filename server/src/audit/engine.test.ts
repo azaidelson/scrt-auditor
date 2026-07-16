@@ -1,0 +1,232 @@
+import { describe, it, expect } from "vitest";
+import { parseFindings, runAudit, type EngineProgress } from "./engine.js";
+
+describe("parseFindings", () => {
+  it("parses a clean JSON array into valid Findings with generated ids + discoveredBy", () => {
+    const raw = JSON.stringify([
+      {
+        severity: "high",
+        title: "SQLi",
+        location: "db.js:3",
+        description: "concat",
+        recommendation: "parameterize",
+      },
+      {
+        severity: "low",
+        title: "Weak random",
+        location: "rand.js:1",
+        description: "Math.random used for tokens",
+        recommendation: "use crypto",
+      },
+    ]);
+    const findings = parseFindings(raw, "security-auditor");
+    expect(findings).toHaveLength(2);
+    expect(findings[0]).toEqual({
+      id: "F1",
+      severity: "high",
+      title: "SQLi",
+      location: "db.js:3",
+      description: "concat",
+      recommendation: "parameterize",
+      discoveredBy: "security-auditor",
+    });
+    expect(findings[1].id).toBe("F2");
+    expect(findings[1].discoveredBy).toBe("security-auditor");
+  });
+
+  it("parses a ```json-fenced array with surrounding prose", () => {
+    const raw = [
+      "Here are the findings I discovered during my review:",
+      "",
+      "```json",
+      JSON.stringify([
+        {
+          severity: "medium",
+          title: "Path traversal",
+          location: "upload.js:10",
+          description: "user-controlled path",
+          recommendation: "sanitize path",
+        },
+      ]),
+      "```",
+      "",
+      "Let me know if you need more detail.",
+    ].join("\n");
+    const findings = parseFindings(raw, "security-auditor");
+    expect(findings).toHaveLength(1);
+    expect(findings[0].title).toBe("Path traversal");
+    expect(findings[0].id).toBe("F1");
+  });
+
+  it("defaults a missing location to 'unspecified' and keeps the finding valid", () => {
+    const raw = JSON.stringify([
+      {
+        severity: "critical",
+        title: "RCE",
+        description: "eval on user input",
+        recommendation: "remove eval",
+      },
+    ]);
+    const findings = parseFindings(raw, "security-auditor");
+    expect(findings).toHaveLength(1);
+    expect(findings[0].location).toBe("unspecified");
+  });
+
+  it("skips an item with an invalid severity", () => {
+    const raw = JSON.stringify([
+      {
+        severity: "catastrophic",
+        title: "Bad severity",
+        location: "x.js:1",
+        description: "d",
+        recommendation: "r",
+      },
+      {
+        severity: "info",
+        title: "Fine",
+        location: "y.js:2",
+        description: "d",
+        recommendation: "r",
+      },
+    ]);
+    const findings = parseFindings(raw, "security-auditor");
+    expect(findings).toHaveLength(1);
+    expect(findings[0].title).toBe("Fine");
+    // id numbering should still reflect generation order (only valid ones kept)
+    expect(findings[0].id).toBe("F1");
+  });
+
+  it("returns [] when no array is present", () => {
+    expect(parseFindings("I found nothing of note.", "security-auditor")).toEqual([]);
+    expect(parseFindings("", "security-auditor")).toEqual([]);
+  });
+});
+
+function fakeAssistantMessage(parentToolUseId: string | null) {
+  return {
+    type: "assistant" as const,
+    message: { id: "msg1", content: [] } as any,
+    parent_tool_use_id: parentToolUseId,
+    uuid: "u1",
+    session_id: "s1",
+  };
+}
+
+function fakeResult(result: string, totalCostUsd: number) {
+  return {
+    type: "result" as const,
+    subtype: "success" as const,
+    duration_ms: 1,
+    duration_api_ms: 1,
+    is_error: false,
+    num_turns: 1,
+    result,
+    stop_reason: null,
+    total_cost_usd: totalCostUsd,
+    usage: {} as any,
+    modelUsage: {},
+    permission_denials: [],
+    uuid: "u2",
+    session_id: "s1",
+  };
+}
+
+async function* gen<T>(items: T[]): AsyncGenerator<T, void, unknown> {
+  for (const item of items) yield item;
+}
+
+describe("runAudit", () => {
+  it("delegates to the injected queryFn and returns parsed findings, cost, and progress events", async () => {
+    const events: EngineProgress[] = [];
+    const queryFn = () =>
+      gen([
+        fakeAssistantMessage("t1"),
+        fakeResult(
+          JSON.stringify([
+            {
+              severity: "high",
+              title: "SQLi",
+              location: "db.js:3",
+              description: "concat",
+              recommendation: "parameterize",
+            },
+          ]),
+          0.02
+        ),
+      ]) as any;
+
+    const result = await runAudit({
+      repoDir: "/tmp/some-repo",
+      prompt: "audit for injection vulnerabilities",
+      onProgress: (ev) => events.push(ev),
+      queryFn,
+    });
+
+    expect(result.findings).toHaveLength(1);
+    expect(result.findings[0]).toMatchObject({
+      id: "F1",
+      severity: "high",
+      title: "SQLi",
+      discoveredBy: "security-auditor",
+    });
+    expect(result.costUsd).toBe(0.02);
+    expect(result.agents).toEqual(["orchestrator:sonnet", "security-auditor:sonnet"]);
+    expect(result.rawResult).toContain("SQLi");
+
+    expect(events.some((e) => e.type.startsWith("subagent-"))).toBe(true);
+    expect(events.some((e) => e.type === "done")).toBe(true);
+  });
+
+  it("uses the LAST successful result message when multiple are yielded", async () => {
+    const queryFn = () =>
+      gen([
+        fakeAssistantMessage("t1"),
+        fakeResult(
+          JSON.stringify([
+            {
+              severity: "low",
+              title: "Placeholder finding",
+              location: "placeholder.js:1",
+              description: "background placeholder",
+              recommendation: "ignore",
+            },
+          ]),
+          0.001
+        ),
+        fakeResult(
+          JSON.stringify([
+            {
+              severity: "critical",
+              title: "Real finding",
+              location: "real.js:9",
+              description: "actual issue",
+              recommendation: "fix it",
+            },
+          ]),
+          0.05
+        ),
+      ]) as any;
+
+    const result = await runAudit({
+      repoDir: "/tmp/some-repo",
+      prompt: "audit",
+      queryFn,
+    });
+
+    expect(result.findings).toHaveLength(1);
+    expect(result.findings[0].title).toBe("Real finding");
+    expect(result.costUsd).toBe(0.05);
+  });
+
+  it("throws when no successful result message ever arrives", async () => {
+    const queryFn = () => gen([fakeAssistantMessage("t1")]) as any;
+
+    await expect(
+      runAudit({
+        repoDir: "/tmp/some-repo",
+        prompt: "audit",
+        queryFn,
+      })
+    ).rejects.toThrow();
+  });
+});
