@@ -24,6 +24,7 @@ function makeReportData(overrides: Partial<ReportData> = {}): ReportData {
     prompt: "audit for security issues",
     model: "claude",
     modelId: "claude-opus-4",
+    auditorVersion: "0.1.0",
     agents: ["orchestrator", "security-auditor", "reconciler"],
     createdAt: "2026-07-15T12:00:00.000Z",
     findings: [

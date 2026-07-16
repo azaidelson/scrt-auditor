@@ -7,10 +7,13 @@ import puppeteer, { type HTTPRequest } from "puppeteer";
  * Hardening:
  *  - JavaScript execution is disabled on the page, so the HTML can carry no
  *    behavior even if the CSP were somehow bypassed.
- *  - Request interception only allows the initial document load and
- *    `data:`/`about:` URLs (needed for `page.setContent`); every network
- *    request (http/https/file/etc.) is aborted, so the render cannot exfiltrate
- *    data or pull in remote content.
+ *  - Request interception allows a request through only when its URL scheme
+ *    is `data:` or `about:` (all `page.setContent` needs); every other
+ *    request — including cross-origin document/iframe navigations, not just
+ *    subresources like http/https/file images — is aborted, so the render
+ *    cannot exfiltrate data or pull in remote content. `page.setContent`
+ *    itself does not generate an interceptable network request, so this
+ *    does not affect normal report rendering.
  *
  * A fresh browser is launched per call. This worker runs audits at
  * concurrency 1, so reusing a shared browser instance across renders is not
@@ -28,11 +31,10 @@ export async function renderPdf(html: string): Promise<Buffer> {
 
     await page.setRequestInterception(true);
     page.on("request", (request: HTTPRequest) => {
-      const resourceType = request.resourceType();
       const url = request.url();
       const isAllowedScheme = url.startsWith("data:") || url.startsWith("about:");
 
-      if (resourceType === "document" || isAllowedScheme) {
+      if (isAllowedScheme) {
         void request.continue();
       } else {
         void request.abort();

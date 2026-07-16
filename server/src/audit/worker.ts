@@ -1,7 +1,7 @@
 import { rmSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
-import type { ModelBackend } from "@auditor/shared";
+import { AUDITOR_VERSION, type ModelBackend } from "@auditor/shared";
 import type { Db } from "../db.js";
 import type { Backend } from "./shim.js";
 import { cloneRepo as defaultCloneRepo } from "./clone.js";
@@ -148,13 +148,15 @@ export class AuditWorker {
         const auditRow = this.db
           .prepare("SELECT created_at FROM audits WHERE id=?")
           .get(job.auditId) as { created_at?: string } | undefined;
+        const modelId = result.modelId ?? job.model;
         const reportData: ReportData = {
           auditId: job.auditId,
           repo: job.repoUrl,
           commit: cloned.commit,
           prompt: job.prompt,
           model: job.model,
-          modelId: job.model,
+          modelId,
+          auditorVersion: AUDITOR_VERSION,
           agents: result.agents,
           createdAt: auditRow?.created_at ?? now(),
           findings: result.findings,
@@ -177,7 +179,7 @@ export class AuditWorker {
         .prepare(
           "UPDATE audits SET findings_json=?, model_id=?, status='complete', finished_at=? WHERE id=?"
         )
-        .run(JSON.stringify(result.findings), job.model, now(), job.auditId);
+        .run(JSON.stringify(result.findings), result.modelId ?? job.model, now(), job.auditId);
     } catch (err) {
       finalStatus = "failed";
       try {

@@ -65,6 +65,7 @@ function makeReportData(overrides: Partial<ReportData> = {}): ReportData {
     prompt: "audit for security issues",
     model: "claude",
     modelId: "claude-opus-4",
+    auditorVersion: "0.1.0",
     agents: ["orchestrator", "security-auditor", "reconciler"],
     createdAt: "2026-07-15T12:00:00.000Z",
     findings: [makeFinding()],
@@ -133,5 +134,31 @@ describe("renderReportHtml", () => {
     const html = renderReportHtml(makeReportData());
     expect(html.trim().toLowerCase().startsWith("<!doctype html>")).toBe(true);
     expect(html).toContain('<meta charset="utf-8">');
+  });
+
+  it("renders the audit prompt, escaped, somewhere between the metadata/trust block and the findings", () => {
+    const distinctivePrompt = "Check for <script>hostile & unsafe\"</script> deserialization bugs, please.";
+    const data = makeReportData({ prompt: distinctivePrompt });
+    const html = renderReportHtml(data);
+
+    expect(html).toContain("Audit Prompt");
+    expect(html).toContain(
+      "Check for &lt;script&gt;hostile &amp; unsafe&quot;&lt;/script&gt; deserialization bugs, please."
+    );
+    expect(html).not.toContain(distinctivePrompt);
+    expect(html).not.toContain("<script>hostile");
+
+    const trustIdx = html.indexOf("Trust boundary");
+    const promptIdx = html.indexOf("Audit Prompt");
+    const findingsIdx = html.indexOf("<h2>Findings</h2>");
+    expect(trustIdx).toBeGreaterThan(-1);
+    expect(promptIdx).toBeGreaterThan(trustIdx);
+    expect(findingsIdx).toBeGreaterThan(promptIdx);
+  });
+
+  it("renders the auditor version in the metadata block", () => {
+    const html = renderReportHtml(makeReportData({ auditorVersion: "0.1.0" }));
+    expect(html).toContain("Auditor version");
+    expect(html).toContain("0.1.0");
   });
 });

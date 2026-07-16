@@ -8,6 +8,7 @@ export interface ReportData {
   prompt: string;
   model: ModelBackend;
   modelId: string;
+  auditorVersion: string;
   agents: string[];
   createdAt: string;
   findings: Finding[];
@@ -155,6 +156,16 @@ export function renderReportHtml(data: ReportData): string {
     padding: 10px 12px;
     margin: 8px 0 16px;
   }
+  .prompt {
+    font-size: 12px;
+    background: #f9fafb;
+    border: 1px solid #e5e7eb;
+    border-radius: 4px;
+    padding: 10px 12px;
+    margin: 8px 0 16px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
   .agents-list { font-size: 12px; margin: 0 0 16px; padding-left: 20px; }
   .badge {
     display: inline-block;
@@ -194,10 +205,14 @@ export function renderReportHtml(data: ReportData): string {
     <tr><th>Commit</th><td>${escapeHtml(data.commit)}</td></tr>
     <tr><th>Model</th><td>${escapeHtml(data.model)} (${escapeHtml(data.modelId)})</td></tr>
     <tr><th>Created at</th><td>${escapeHtml(data.createdAt)}</td></tr>
+    <tr><th>Auditor version</th><td>${escapeHtml(data.auditorVersion)}</td></tr>
   </table>
 
   <h2>Trust boundary</h2>
   <p class="trust-statement">${escapeHtml(trustStatement(data.model))}</p>
+
+  <h2>Audit Prompt</h2>
+  <p class="prompt">${escapeHtml(data.prompt)}</p>
 
   <h2>Models / agents used</h2>
   <ul class="agents-list">

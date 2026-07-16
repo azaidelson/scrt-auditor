@@ -292,6 +292,69 @@ describe("AuditWorker", () => {
     expect(events.some((e) => e.type === "rendering")).toBe(true);
   });
 
+  it("uses the engine's actual modelId (not the backend tier) in the report and the DB", async () => {
+    const { db, auditId } = setupDb();
+    const workDir = tmpDir("worker-workdir-");
+    const cloneRepo = vi.fn(async () => ({ dir: tmpDir("worker-clone-"), commit: "abc123" }));
+    const runAudit = vi.fn(async () => ({
+      findings: [],
+      agents: ["orchestrator:sonnet"],
+      costUsd: 0.1,
+      rawResult: "[]",
+      modelId: "sonnet",
+    }));
+    const renderReportHtml = vi.fn(() => "<html>report</html>");
+    const renderPdf = vi.fn(async () => Buffer.from("%PDF-1.4 fake"));
+    const worker = new AuditWorker({
+      db,
+      workDir,
+      cloneRepo: cloneRepo as any,
+      runAudit: runAudit as any,
+      renderReportHtml: renderReportHtml as any,
+      renderPdf: renderPdf as any,
+    });
+
+    // job.model is the backend tier ("claude"); the engine's real modelId ("sonnet")
+    // must be what ends up in the report and the DB, not the tier.
+    worker.enqueue(baseJob({ auditId, model: "claude" }));
+
+    const row = await waitForStatus(db, auditId);
+    expect(row.status).toBe("complete");
+    expect(row.model_id).toBe("sonnet");
+    expect(renderReportHtml).toHaveBeenCalledTimes(1);
+    const reportData = renderReportHtml.mock.calls[0][0] as { model: string; modelId: string };
+    expect(reportData.model).toBe("claude");
+    expect(reportData.modelId).toBe("sonnet");
+  });
+
+  it("falls back to job.model for modelId when the engine result omits it", async () => {
+    const { db, auditId } = setupDb();
+    const workDir = tmpDir("worker-workdir-");
+    const cloneRepo = vi.fn(async () => ({ dir: tmpDir("worker-clone-"), commit: "abc123" }));
+    const runAudit = vi.fn(async () => ({
+      findings: [],
+      agents: [],
+      costUsd: 0,
+      rawResult: "[]",
+    }));
+    const renderReportHtml = vi.fn(() => "<html>report</html>");
+    const renderPdf = vi.fn(async () => Buffer.from("%PDF-1.4 fake"));
+    const worker = new AuditWorker({
+      db,
+      workDir,
+      cloneRepo: cloneRepo as any,
+      runAudit: runAudit as any,
+      renderReportHtml: renderReportHtml as any,
+      renderPdf: renderPdf as any,
+    });
+
+    worker.enqueue(baseJob({ auditId, model: "claude" }));
+
+    const row = await waitForStatus(db, auditId);
+    expect(row.status).toBe("complete");
+    expect(row.model_id).toBe("claude");
+  });
+
   it("fails the job when PDF rendering throws, without leaking secrets, and still processes the next job", async () => {
     const { db, auditId: id1 } = setupDb();
     const id2 = insertAudit(db);

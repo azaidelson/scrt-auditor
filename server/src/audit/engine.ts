@@ -21,9 +21,13 @@ export interface AuditEngineResult {
   agents: string[];
   costUsd: number;
   rawResult: string;
+  modelId: string;
 }
 
 const READ_ONLY_TOOLS = ["Read", "Glob", "Grep", "Agent"] as const;
+
+/** The actual model requested from the SDK for the orchestrator + subagent. */
+const ENGINE_MODEL = "sonnet";
 
 const SECURITY_AUDITOR_PROMPT = `You are a security auditor subagent. You have read-only access to the
 repository via Read, Glob, and Grep. Investigate the repository for security vulnerabilities relevant
@@ -150,7 +154,7 @@ export async function runAudit(opts: AuditEngineOptions): Promise<AuditEngineRes
         description: "Read-only security auditor that investigates the repository for vulnerabilities.",
         prompt: SECURITY_AUDITOR_PROMPT,
         tools: ["Read", "Glob", "Grep"],
-        model: "sonnet",
+        model: ENGINE_MODEL,
       },
     },
     forwardSubagentText: true,
@@ -184,8 +188,9 @@ export async function runAudit(opts: AuditEngineOptions): Promise<AuditEngineRes
 
   return {
     findings,
-    agents: ["orchestrator:sonnet", "security-auditor:sonnet"],
+    agents: [`orchestrator:${ENGINE_MODEL}`, `security-auditor:${ENGINE_MODEL}`],
     costUsd: lastSuccess.total_cost_usd ?? 0,
     rawResult: lastSuccess.result,
+    modelId: ENGINE_MODEL,
   };
 }
