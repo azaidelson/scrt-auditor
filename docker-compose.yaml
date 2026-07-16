@@ -11,12 +11,22 @@ services:
     volumes:
       - auditor-data:/app/data
   litellm:
-    image: ghcr.io/berriai/litellm:main-v1.55.8
+    # Pinned by digest (not a floating tag) for reproducibility; the
+    # main-latest tag resolved to litellm==1.94.0 at the time this digest was
+    # captured, whose /v1/messages endpoint validates against the modern
+    # Agent SDK request shape (role:"system" messages, current tool schemas)
+    # instead of the older schema that used to 422 before the request ever
+    # reached Anthropic.
+    image: ghcr.io/berriai/litellm:main-latest@sha256:4d00db88fc8aba3e2c1cfaddbce6ae81f6de3b8826148e428ecbcc99b0a0f62b
     command: ["--config", "/app/config.yaml", "--port", "4000"]
     volumes:
       - ./litellm/config.yaml:/app/config.yaml:ro
     environment:
       SECRETAI_API_BASE: ${SECRETAI_API_BASE:-http://localhost:8000/v1}
+      # Belt-and-suspenders alongside config.yaml's set_verbose: false - keeps
+      # request bodies (which carry the shim's injected body-level api_key)
+      # out of logs even if set_verbose is deprecated/ignored on this image.
+      LITELLM_LOG: ERROR
     expose:
       - "4000"
 

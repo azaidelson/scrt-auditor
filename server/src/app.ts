@@ -5,12 +5,15 @@ import { resolve } from "node:path";
 import { existsSync } from "node:fs";
 import type { Db } from "./db.js";
 import { registerAuthRoutes } from "./auth/routes.js";
+import { registerAuditRoutes } from "./audit/routes.js";
+import type { AuditWorker } from "./audit/worker.js";
 
 export interface BuildAppOpts {
   db: Db;
   jwtSecret: string;
   isProd: boolean;
   webDist?: string;
+  worker?: AuditWorker;
 }
 
 export function buildApp(opts: BuildAppOpts): FastifyInstance {
@@ -19,6 +22,15 @@ export function buildApp(opts: BuildAppOpts): FastifyInstance {
 
   app.get("/api/health", async () => ({ status: "ok" }));
   registerAuthRoutes(app, { db: opts.db, jwtSecret: opts.jwtSecret, isProd: opts.isProd });
+
+  if (opts.worker) {
+    registerAuditRoutes(app, {
+      db: opts.db,
+      worker: opts.worker,
+      jwtSecret: opts.jwtSecret,
+      isProd: opts.isProd,
+    });
+  }
 
   if (opts.webDist && existsSync(opts.webDist)) {
     const root = resolve(opts.webDist);

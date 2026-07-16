@@ -1,6 +1,22 @@
 # LiteLLM gateway: serves Anthropic /v1/messages, routes to three backends.
-# User provider keys are NOT stored here — they arrive per-request via BYOK
-# (forward_llm_provider_auth_headers) from the auth-injection shim.
+# User provider keys are NOT stored here.
+#
+# BYOK mechanism (validated end-to-end against this pinned image): litellm's
+# Anthropic request path resolves the outbound x-api-key from its own
+# config/env at request-validation time, and that resolved value OVERWRITES
+# any forwarded x-api-key/authorization header when the outbound request is
+# built - so header-only forwarding never actually reaches Anthropic (confirmed
+# by direct testing: a forwarded x-api-key header is silently dropped/ignored).
+# The mechanism litellm DOES honor per-request is a body-level `api_key` field
+# on the /v1/messages request (its "dynamic api key" override, litellm/router.py
+# `dynamic_api_key = kwargs.get("api_key")`), which takes priority over the
+# router-configured deployment key. The shim (server/src/audit/shim.ts) injects
+# the current job's real key there for the claude backend. See shim.ts for the
+# full explanation and citations.
+#
+# general_settings.forward_client_headers_to_llm_api (below) is NOT the BYOK
+# path - it just forwards supplementary `x-*`/`anthropic-beta` request headers
+# verbatim; harmless to leave on, not load-bearing for auth.
 model_list:
   - model_name: claude
     litellm_params:
@@ -8,15 +24,35 @@ model_list:
   - model_name: openai
     litellm_params:
       model: openai/gpt-4o
+      # Not a real key: the OpenAI-compatible SDK client litellm builds at
+      # startup refuses to construct with no api_key at all (openai.OpenAIError),
+      # which crashes the whole proxy on boot. This placeholder only lets the
+      # client construct; it is never used for a real request.
+      api_key: "byok-forwarded-per-request-placeholder"
   - model_name: secretai
     litellm_params:
       model: openai/gpt-oss:120b
       api_base: os.environ/SECRETAI_API_BASE
+      api_key: "byok-forwarded-per-request-placeholder"
+  # Wildcard passthrough: the Agent SDK sends real Anthropic model ids (e.g.
+  # claude-opus-4-8, claude-sonnet-4-5-...) in the request `model` field, not
+  # the `claude` alias above. This forwards any claude-* id straight to
+  # Anthropic. Auth comes from the shim's body-level `api_key` injection (see
+  # the file header above) — no key is stored here.
+  - model_name: "claude-*"
+    litellm_params:
+      model: "anthropic/claude-*"
 
 litellm_settings:
-  forward_llm_provider_auth_headers: true
   # Request/header logging must stay off so forwarded BYOK keys never reach logs.
   set_verbose: false
 
 general_settings:
   disable_spend_logs: true
+  # Forwards inbound `x-*`/`anthropic-beta` request headers through to the
+  # upstream call. NOT the BYOK mechanism (see file header) - litellm's own
+  # resolved key always wins for x-api-key regardless of this setting - but
+  # harmless and forwards other useful client headers.
+  # (litellm_settings.forward_llm_provider_auth_headers, used in an earlier
+  # version of this config, is not a real setting - it silently no-ops.)
+  forward_client_headers_to_llm_api: true
