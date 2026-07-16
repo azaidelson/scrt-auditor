@@ -145,8 +145,12 @@ export async function runAudit(opts: AuditEngineOptions): Promise<AuditEngineRes
   const options: Options = {
     cwd: opts.repoDir,
     settingSources: [],
-    permissionMode: "bypassPermissions",
-    allowDangerouslySkipPermissions: true,
+    // NOTE: do NOT use permissionMode "bypassPermissions" / allowDangerouslySkipPermissions.
+    // Claude Code refuses --dangerously-skip-permissions when running as root (which is the
+    // case in the container). Headless permission decisions are made entirely by the
+    // `canUseTool` callback below (deny-by-default, read-only allowlist), so no bypass flag
+    // is needed and there is no interactive prompt to hang on.
+    permissionMode: "default",
     allowedTools: [...READ_ONLY_TOOLS],
     disallowedTools: ["Bash", "Write", "Edit", "WebFetch", "WebSearch"],
     agents: {
