@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { register, login, me } from "./api.js";
+import { register, login, me, verifyBundle } from "./api.js";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -25,5 +25,18 @@ describe("api client", () => {
       new Response(JSON.stringify({ error: "invalid email or password" }), { status: 401 })
     );
     await expect(login("user@example.com", "nope")).rejects.toThrow(/invalid/i);
+  });
+
+  it("verifyBundle posts the raw bundle body to /api/verify and returns the result", async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(
+        new Response(JSON.stringify({ verified: true, attested: false, checks: [] }), { status: 200 })
+      );
+    const result = await verifyBundle(new Blob(["x"]));
+    expect(result).toMatchObject({ verified: true, attested: false, checks: [] });
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("/api/verify");
+    expect((init as RequestInit).method).toBe("POST");
   });
 });

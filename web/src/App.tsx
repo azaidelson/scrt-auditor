@@ -4,6 +4,7 @@ import { me, type PublicUser } from "./api.js";
 import { Login } from "./pages/Login.js";
 import { Register } from "./pages/Register.js";
 import { Dashboard } from "./pages/Dashboard.js";
+import { Verify } from "./pages/Verify.js";
 
 export function App() {
   const [user, setUser] = useState<PublicUser | null>(null);
@@ -21,6 +22,7 @@ export function App() {
       <Routes>
         <Route path="/login" element={<Login onAuthed={setUser} />} />
         <Route path="/register" element={<Register onAuthed={setUser} />} />
+        <Route path="/verify" element={<Verify />} />
         <Route
           path="/"
           element={user ? <Dashboard user={user} onLogout={() => setUser(null)} /> : <Navigate to="/login" />}

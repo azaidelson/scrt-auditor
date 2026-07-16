@@ -27,6 +27,7 @@ export function Login({ onAuthed }: { onAuthed: (u: PublicUser) => void }) {
       <input type="password" placeholder="Password" value={password} onChange={(e) => setPassword(e.target.value)} />
       <button type="submit">Log in</button>
       <p>No account? <Link to="/register">Register</Link></p>
+      <p><Link to="/verify">Verify a report bundle</Link></p>
     </form>
   );
 }
