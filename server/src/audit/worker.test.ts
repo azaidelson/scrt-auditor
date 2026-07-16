@@ -1,9 +1,13 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { mkdtempSync, existsSync, rmSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb, type Db } from "../db.js";
 import { AuditWorker, type AuditJob } from "./worker.js";
+import { LocalSigner, type Signer } from "../sign/signer.js";
+import { verifySignature } from "../sign/ed25519.js";
+import { readBundle } from "../sign/bundle.js";
 
 function setupDb(): { db: Db; auditId: number } {
   const db = openDb(":memory:");
@@ -388,5 +392,118 @@ describe("AuditWorker", () => {
 
     const row2 = await waitForStatus(db, id2);
     expect(row2.status).toBe("complete");
+  });
+
+  it("signs the manifest, self-verifies, and builds a proof bundle before marking the job complete", async () => {
+    const { db, auditId } = setupDb();
+    const workDir = tmpDir("worker-workdir-");
+    const pdfBuffer = Buffer.from("%PDF-1.4 fake");
+    const cloneRepo = vi.fn(async () => ({ dir: tmpDir("worker-clone-"), commit: "abc123" }));
+    const runAudit = vi.fn(async () => ({
+      findings: [],
+      agents: ["orchestrator:sonnet"],
+      costUsd: 0.1,
+      rawResult: "[]",
+      modelId: "sonnet",
+    }));
+    const renderReportHtml = vi.fn(() => "<html>report</html>");
+    const renderPdf = vi.fn(async () => pdfBuffer);
+    const realSigner = new LocalSigner();
+    let capturedPublicKeyPem = "";
+    const signer: Signer = {
+      async sign(bytes: Buffer) {
+        const result = await realSigner.sign(bytes);
+        capturedPublicKeyPem = result.publicKeyPem;
+        return result;
+      },
+    };
+    const worker = new AuditWorker({
+      db,
+      workDir,
+      cloneRepo: cloneRepo as any,
+      runAudit: runAudit as any,
+      renderReportHtml: renderReportHtml as any,
+      renderPdf: renderPdf as any,
+      signer,
+    });
+
+    const events: any[] = [];
+    worker.onProgress(auditId, (ev) => events.push(ev));
+
+    worker.enqueue(baseJob({ auditId }));
+
+    const row = await waitForStatus(db, auditId);
+    expect(row.status).toBe("complete");
+    expect(events.some((e) => e.type === "signing")).toBe(true);
+
+    // Bundle file exists and is a real zip.
+    expect(row.bundle_path).toBeTruthy();
+    expect(existsSync(row.bundle_path)).toBe(true);
+    const zipBytes = readFileSync(row.bundle_path);
+    expect(zipBytes.subarray(0, 2).toString()).toBe("PK");
+
+    // Manifest persisted and correct.
+    expect(row.manifest_json).toBeTruthy();
+    const manifest = JSON.parse(row.manifest_json);
+    expect(manifest.pdfSha256).toBe(createHash("sha256").update(pdfBuffer).digest("hex"));
+    expect(manifest.modelId).toBe("sonnet");
+
+    // Signature persisted and verifies against the signer's public key.
+    expect(row.signature).toBeTruthy();
+    expect(
+      verifySignature(Buffer.from(row.manifest_json, "utf8"), row.signature, capturedPublicKeyPem)
+    ).toBe(true);
+
+    // The bundle's manifest entry is byte-identical to what was persisted/signed.
+    const bundleParts = await readBundle(zipBytes);
+    expect(bundleParts.manifestBytes.equals(Buffer.from(row.manifest_json, "utf8"))).toBe(true);
+  });
+
+  it("fails closed: a bad signer whose signature doesn't verify fails the job, no bundle is written, and the queue continues", async () => {
+    const { db, auditId: id1 } = setupDb();
+    const id2 = insertAudit(db);
+    const workDir = tmpDir("worker-workdir-");
+    const cloneRepo = vi.fn(async () => ({ dir: tmpDir("worker-clone-"), commit: "c" }));
+    const runAudit = vi.fn(async () => ({ findings: [], agents: [], costUsd: 0, rawResult: "[]" }));
+    const renderReportHtml = vi.fn(() => "<html></html>");
+    const renderPdf = vi.fn(async () => Buffer.from("%PDF-1.4 fake"));
+
+    // Signs with key A's private key but returns key B's public key, so the
+    // signature never verifies against what's returned.
+    const signerA = new LocalSigner();
+    const signerB = new LocalSigner();
+    const badSigner: Signer = {
+      async sign(bytes: Buffer) {
+        const real = await signerA.sign(bytes);
+        const other = await signerB.sign(bytes);
+        return { signatureB64: real.signatureB64, publicKeyPem: other.publicKeyPem, quote: real.quote };
+      },
+    };
+
+    const worker = new AuditWorker({
+      db,
+      workDir,
+      cloneRepo: cloneRepo as any,
+      runAudit: runAudit as any,
+      renderReportHtml: renderReportHtml as any,
+      renderPdf: renderPdf as any,
+      signer: badSigner,
+    });
+
+    worker.enqueue(baseJob({ auditId: id1 }));
+    worker.enqueue(baseJob({ auditId: id2 }));
+
+    const row1 = await waitForStatus(db, id1);
+    expect(row1.status).toBe("failed");
+    expect(row1.error).toMatch(/self-verification/);
+    expect(row1.bundle_path).toBeFalsy();
+
+    // Job 2 uses the same (permanently bad) signer, so it fails the same
+    // fail-closed check - but the key thing this asserts is that the queue
+    // is not wedged: it reaches a terminal state instead of hanging forever.
+    const row2 = await waitForStatus(db, id2);
+    expect(row2.status).toBe("failed");
+    expect(row2.error).toMatch(/self-verification/);
+    expect(worker.getCurrentJobKey()).toBeNull();
   });
 });
