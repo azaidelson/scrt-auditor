@@ -4,6 +4,9 @@ WORKDIR /app
 # Native build deps for better-sqlite3
 RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ \
   && rm -rf /var/lib/apt/lists/*
+# Puppeteer's postinstall would otherwise download its own ~150MB Chromium;
+# the runtime image uses the system Chromium instead (see runtime stage).
+ENV PUPPETEER_SKIP_DOWNLOAD=true
 COPY package.json package-lock.json ./
 COPY shared/package.json shared/
 COPY server/package.json server/
@@ -18,7 +21,12 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV DATABASE_PATH=/app/data/auditor.db
 ENV WEB_DIST=/app/web/dist
-RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ \
+# Skip Puppeteer's bundled Chromium download; we install the system package below.
+ENV PUPPETEER_SKIP_DOWNLOAD=true
+ENV PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 make g++ \
+    chromium fonts-liberation ca-certificates \
   && rm -rf /var/lib/apt/lists/*
 COPY package.json package-lock.json ./
 COPY shared/package.json shared/

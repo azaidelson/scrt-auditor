@@ -211,6 +211,7 @@ describe("runAudit", () => {
     expect(result.costUsd).toBe(0.02);
     expect(result.agents).toEqual(["orchestrator:sonnet", "security-auditor:sonnet"]);
     expect(result.rawResult).toContain("SQLi");
+    expect(result.modelId).toBe("sonnet");
 
     expect(events.some((e) => e.type.startsWith("subagent-"))).toBe(true);
     expect(events.some((e) => e.type === "done")).toBe(true);

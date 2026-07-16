@@ -27,7 +27,12 @@ const finding = {
   discoveredBy: "security-auditor",
 };
 
-function makeApp(opts?: { cloneRepo?: any; runAudit?: any }): { app: FastifyInstance; db: Db; worker: AuditWorker } {
+function makeApp(opts?: {
+  cloneRepo?: any;
+  runAudit?: any;
+  renderReportHtml?: any;
+  renderPdf?: any;
+}): { app: FastifyInstance; db: Db; worker: AuditWorker } {
   const db: Db = openDb(":memory:");
   const workDir = tmpDir("routes-workdir-");
   const cloneRepo =
@@ -35,7 +40,10 @@ function makeApp(opts?: { cloneRepo?: any; runAudit?: any }): { app: FastifyInst
   const runAudit =
     opts?.runAudit ??
     vi.fn(async () => ({ findings: [finding], agents: ["orchestrator:sonnet"], costUsd: 0.1, rawResult: "[]" }));
-  const worker = new AuditWorker({ db, workDir, cloneRepo, runAudit });
+  // Fast fakes by default, so the routes suite never launches Chromium.
+  const renderReportHtml = opts?.renderReportHtml ?? vi.fn(() => "<html>fake report</html>");
+  const renderPdf = opts?.renderPdf ?? vi.fn(async () => Buffer.from("%PDF-1.4 fake"));
+  const worker = new AuditWorker({ db, workDir, cloneRepo, runAudit, renderReportHtml, renderPdf });
   const app = buildApp({ db, jwtSecret: getOrCreateJwtSecret(db), isProd: false, worker });
   return { app, db, worker };
 }
@@ -282,5 +290,62 @@ describe("audit routes", () => {
     const owner = await app.inject({ method: "GET", url: `/api/audits/${id}/events`, headers: { cookie: cookieA } });
     expect(owner.statusCode).toBe(200);
     expect(owner.headers["content-type"]).toMatch(/text\/event-stream/);
+  });
+
+  it("GET /api/audits/:id/report.pdf streams the PDF for the owner once the job completes", async () => {
+    const { app } = makeApp();
+    const cookieA = await registerUser(app, "a@example.com");
+    const cookieB = await registerUser(app, "b@example.com");
+    const created = await app.inject({
+      method: "POST",
+      url: "/api/audits",
+      headers: { cookie: cookieA },
+      payload: validBody,
+    });
+    const { id } = created.json();
+
+    await waitForStatus(app, cookieA, id);
+
+    const ownerRes = await app.inject({
+      method: "GET",
+      url: `/api/audits/${id}/report.pdf`,
+      headers: { cookie: cookieA },
+    });
+    expect(ownerRes.statusCode).toBe(200);
+    expect(ownerRes.headers["content-type"]).toBe("application/pdf");
+    expect(ownerRes.headers["content-disposition"]).toContain(`attachment; filename="audit-${id}.pdf"`);
+    expect(ownerRes.rawPayload.subarray(0, 5).toString()).toBe("%PDF-");
+
+    const nonOwnerRes = await app.inject({
+      method: "GET",
+      url: `/api/audits/${id}/report.pdf`,
+      headers: { cookie: cookieB },
+    });
+    expect(nonOwnerRes.statusCode).toBe(404);
+  });
+
+  it("GET /api/audits/:id/report.pdf 404s with 'report not ready' before the PDF exists", async () => {
+    const { app, db } = makeApp();
+    const cookie = await registerUser(app, "a@example.com");
+    const created = await app.inject({
+      method: "POST",
+      url: "/api/audits",
+      headers: { cookie },
+      payload: validBody,
+    });
+    const { id } = created.json();
+
+    // Force the row back to "no pdf yet" regardless of how far the in-process
+    // worker has already gotten, so this test deterministically covers the
+    // not-ready path.
+    db.prepare("UPDATE audits SET pdf_path=NULL WHERE id=?").run(id);
+
+    const res = await app.inject({
+      method: "GET",
+      url: `/api/audits/${id}/report.pdf`,
+      headers: { cookie },
+    });
+    expect(res.statusCode).toBe(404);
+    expect(res.json()).toEqual({ error: "report not ready" });
   });
 });
