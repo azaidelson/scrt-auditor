@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { register, login, me, verifyBundle } from "./api.js";
+import { register, login, me, verifyBundle, createAudit, listAudits } from "./api.js";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -38,5 +38,47 @@ describe("api client", () => {
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toBe("/api/verify");
     expect((init as RequestInit).method).toBe("POST");
+  });
+
+  it("createAudit posts to /api/audits with credentials included and returns the id", async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response(JSON.stringify({ id: 42 }), { status: 201 }));
+    const result = await createAudit({
+      repoUrl: "https://github.com/example/repo",
+      model: "claude",
+      apiKey: "sk-test",
+      prompt: "audit this repo",
+    });
+    expect(result).toEqual({ id: 42 });
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("/api/audits");
+    expect((init as RequestInit).method).toBe("POST");
+    expect((init as RequestInit).credentials).toBe("include");
+  });
+
+  it("listAudits GETs /api/audits and maps rows to camelCase summaries", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify([
+          { id: 2, repo: "https://github.com/example/repo", model: "claude", status: "complete", created_at: "t1", finished_at: "t2" },
+        ]),
+        { status: 200 }
+      )
+    );
+    const audits = await listAudits();
+    expect(audits).toEqual([
+      {
+        id: 2,
+        repo: "https://github.com/example/repo",
+        model: "claude",
+        status: "complete",
+        createdAt: "t1",
+        finishedAt: "t2",
+      },
+    ]);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("/api/audits");
+    expect((init as RequestInit).credentials).toBe("include");
   });
 });
