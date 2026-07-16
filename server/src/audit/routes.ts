@@ -1,4 +1,5 @@
 import type { FastifyInstance } from "fastify";
+import { existsSync, createReadStream } from "node:fs";
 import { auditRequestSchema } from "@auditor/shared";
 import type { Db } from "../db.js";
 import { makeRequireAuth, type AuthDeps } from "../auth/routes.js";
@@ -18,6 +19,7 @@ interface AuditRow {
   prompt: string;
   status: string;
   findings_json: string | null;
+  pdf_path: string | null;
   error: string | null;
   created_at: string;
   finished_at: string | null;
@@ -95,6 +97,18 @@ export function registerAuditRoutes(app: FastifyInstance, deps: AuditRoutesDeps)
     if (!row) return reply.code(404).send({ error: "not found" });
     const findings = row.findings_json ? JSON.parse(row.findings_json) : [];
     return reply.send({ findings });
+  });
+
+  app.get("/api/audits/:id/report.pdf", { preHandler: requireAuth }, async (request, reply) => {
+    const id = Number((request.params as { id: string }).id);
+    const row = getOwnedAudit(db, id, request.user!.userId);
+    if (!row) return reply.code(404).send({ error: "not found" });
+    if (!row.pdf_path || !existsSync(row.pdf_path)) {
+      return reply.code(404).send({ error: "report not ready" });
+    }
+    reply.header("content-type", "application/pdf");
+    reply.header("content-disposition", `attachment; filename="audit-${id}.pdf"`);
+    return reply.send(createReadStream(row.pdf_path));
   });
 
   app.get("/api/audits/:id/events", { preHandler: requireAuth }, async (request, reply) => {
