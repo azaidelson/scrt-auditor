@@ -16,6 +16,7 @@
   --accent-strong: #16a34a;
   --danger: #ef4444;
   --danger-fg: #2b0a0a;
+  --danger-text: #fca5a5;
   --warn: #f59e0b;
   --info: #38bdf8;
 
@@ -435,7 +436,7 @@ button {
 
 .ui-field__error {
   font-size: 0.8rem;
-  color: var(--danger);
+  color: var(--danger-text);
 }
 
 .ui-input,
@@ -525,7 +526,7 @@ button {
 
 .ui-badge--failed {
   background: rgba(239, 68, 68, 0.14);
-  color: var(--danger);
+  color: var(--danger-text);
   border-color: rgba(239, 68, 68, 0.35);
 }
 
