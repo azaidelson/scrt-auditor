@@ -3,7 +3,7 @@ import { existsSync, createReadStream } from "node:fs";
 import { auditRequestSchema } from "@auditor/shared";
 import type { Db } from "../db.js";
 import { makeRequireAuth, type AuthDeps } from "../auth/routes.js";
-import type { AuditWorker, WorkerProgressEvent } from "./worker.js";
+import type { AuditWorker, AuditEvent } from "./worker.js";
 
 export interface AuditRoutesDeps extends AuthDeps {
   worker: AuditWorker;
@@ -120,6 +120,25 @@ export function registerAuditRoutes(app: FastifyInstance, deps: AuditRoutesDeps)
     return reply.send(createReadStream(row.bundle_path));
   });
 
+  app.get("/api/audits/:id/log", { preHandler: requireAuth }, async (request, reply) => {
+    const id = Number((request.params as { id: string }).id);
+    const row = getOwnedAudit(db, id, request.user!.userId);
+    if (!row) return reply.code(404).send({ error: "not found" });
+    const events = db
+      .prepare("SELECT seq, ts, phase, message FROM audit_events WHERE audit_id=? ORDER BY seq")
+      .all(id) as AuditEvent[];
+    return reply.send({ events });
+  });
+
+  app.post("/api/audits/:id/cancel", { preHandler: requireAuth }, async (request, reply) => {
+    const id = Number((request.params as { id: string }).id);
+    const row = getOwnedAudit(db, id, request.user!.userId);
+    if (!row) return reply.code(404).send({ error: "not found" });
+    const result = worker.cancel(id);
+    if (result === "cancelled") return reply.code(200).send({ status: "cancelled" });
+    return reply.code(409).send({ error: "audit is not running" });
+  });
+
   app.get("/api/audits/:id/events", { preHandler: requireAuth }, async (request, reply) => {
     const id = Number((request.params as { id: string }).id);
     const row = getOwnedAudit(db, id, request.user!.userId);
@@ -144,22 +163,52 @@ export function registerAuditRoutes(app: FastifyInstance, deps: AuditRoutesDeps)
       reply.raw.end();
     };
 
-    // Subscribe BEFORE re-checking status: if the job reaches a terminal
-    // state in the gap between the ownership read above and here, the
-    // terminal status event still arrives through this listener instead of
-    // the stream (and this handler) hanging open forever.
-    const unsub = worker.onProgress(id, (ev: WorkerProgressEvent) => {
-      send(ev);
-      if (ev.type === "status" && (ev.status === "complete" || ev.status === "failed")) {
-        close();
+    const isTerminal = (phase: string) =>
+      phase === "complete" || phase === "failed" || phase === "cancelled";
+
+    // Replay-then-stream: subscribe BEFORE reading the persisted backlog so
+    // no live event that arrives during the backlog read is ever lost. Any
+    // live event received while we're still draining the backlog is buffered
+    // instead of sent; once the backlog has been sent, the buffer is drained
+    // (skipping anything already covered by the backlog) and the listener
+    // switches to sending directly. Every event is deduped by seq via
+    // lastSeq, so a reconnecting client sees the full history exactly once
+    // with no gap.
+    let draining = true;
+    const pending: AuditEvent[] = [];
+    let lastSeq = 0;
+
+    const unsub = worker.onProgress(id, (ev: AuditEvent) => {
+      if (draining) {
+        pending.push(ev);
+        return;
       }
+      if (ev.seq <= lastSeq) return;
+      lastSeq = ev.seq;
+      send(ev);
+      if (isTerminal(ev.phase)) close();
     });
     request.raw.on("close", unsub);
 
-    const current = getOwnedAudit(db, id, request.user!.userId) ?? row;
-    send({ type: "status", status: current.status });
-    if (current.status === "complete" || current.status === "failed") {
-      close();
+    const backlog = db
+      .prepare("SELECT seq, ts, phase, message FROM audit_events WHERE audit_id=? ORDER BY seq")
+      .all(id) as AuditEvent[];
+
+    let sawTerminal = false;
+    for (const ev of backlog) {
+      send(ev);
+      lastSeq = ev.seq;
+      if (isTerminal(ev.phase)) sawTerminal = true;
     }
+
+    draining = false;
+    for (const ev of pending) {
+      if (ev.seq <= lastSeq) continue;
+      lastSeq = ev.seq;
+      send(ev);
+      if (isTerminal(ev.phase)) sawTerminal = true;
+    }
+
+    if (sawTerminal) close();
   });
 }

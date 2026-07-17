@@ -316,6 +316,77 @@ describe("audit routes", () => {
     expect(owner.headers["content-type"]).toMatch(/text\/event-stream/);
   });
 
+  it("GET /api/audits/:id/log returns persisted events in ascending seq order for the owner, 404s for a non-owner", async () => {
+    const { app } = makeApp();
+    const cookieA = await registerUser(app, "a@example.com");
+    const cookieB = await registerUser(app, "b@example.com");
+    const created = await app.inject({
+      method: "POST",
+      url: "/api/audits",
+      headers: { cookie: cookieA },
+      payload: validBody,
+    });
+    const { id } = created.json();
+
+    await waitForStatus(app, cookieA, id);
+
+    const ownerRes = await app.inject({ method: "GET", url: `/api/audits/${id}/log`, headers: { cookie: cookieA } });
+    expect(ownerRes.statusCode).toBe(200);
+    const { events } = ownerRes.json();
+    expect(events.length).toBeGreaterThan(0);
+    expect(events.some((e: any) => e.phase === "queued")).toBe(true);
+    expect(events.some((e: any) => e.phase === "complete")).toBe(true);
+    const seqs = events.map((e: any) => e.seq);
+    expect(seqs).toEqual([...seqs].sort((a, b) => a - b));
+
+    const nonOwnerRes = await app.inject({ method: "GET", url: `/api/audits/${id}/log`, headers: { cookie: cookieB } });
+    expect(nonOwnerRes.statusCode).toBe(404);
+  });
+
+  it("POST /api/audits/:id/cancel cancels a still-queued audit for the owner, 404s for a non-owner", async () => {
+    const runAudit = vi.fn(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      return { findings: [finding], agents: ["orchestrator:sonnet"], costUsd: 0.1, rawResult: "[]" };
+    });
+    const { app } = makeApp({ runAudit });
+    const cookieA = await registerUser(app, "a@example.com");
+    const cookieB = await registerUser(app, "b@example.com");
+
+    const first = await app.inject({
+      method: "POST",
+      url: "/api/audits",
+      headers: { cookie: cookieA },
+      payload: validBody,
+    });
+    const firstId = first.json().id;
+
+    const second = await app.inject({
+      method: "POST",
+      url: "/api/audits",
+      headers: { cookie: cookieA },
+      payload: validBody,
+    });
+    const secondId = second.json().id;
+
+    // secondId is still queued behind the slow first job.
+    const nonOwnerRes = await app.inject({
+      method: "POST",
+      url: `/api/audits/${secondId}/cancel`,
+      headers: { cookie: cookieB },
+    });
+    expect(nonOwnerRes.statusCode).toBe(404);
+
+    const ownerRes = await app.inject({
+      method: "POST",
+      url: `/api/audits/${secondId}/cancel`,
+      headers: { cookie: cookieA },
+    });
+    expect(ownerRes.statusCode).toBe(200);
+    expect(ownerRes.json()).toEqual({ status: "cancelled" });
+
+    await waitForStatus(app, cookieA, firstId);
+  });
+
   it("GET /api/audits/:id/report.pdf streams the PDF for the owner once the job completes", async () => {
     const { app } = makeApp();
     const cookieA = await registerUser(app, "a@example.com");

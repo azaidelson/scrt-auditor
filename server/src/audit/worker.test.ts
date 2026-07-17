@@ -34,7 +34,7 @@ function waitForStatus(db: Db, auditId: number, timeoutMs = 2000): Promise<any> 
   return new Promise((resolve, reject) => {
     const check = () => {
       const row = db.prepare("SELECT * FROM audits WHERE id=?").get(auditId) as any;
-      if (row.status === "complete" || row.status === "failed") {
+      if (row.status === "complete" || row.status === "failed" || row.status === "cancelled") {
         resolve(row);
         return;
       }
@@ -253,9 +253,9 @@ describe("AuditWorker", () => {
     worker.enqueue(baseJob({ auditId }));
     await waitForStatus(db, auditId);
 
-    expect(events.some((e) => e.type === "status" && e.status === "running")).toBe(true);
-    expect(events.some((e) => e.type === "done")).toBe(true);
-    expect(events.some((e) => e.type === "status" && e.status === "complete")).toBe(true);
+    expect(events.some((e) => e.phase === "cloning")).toBe(true);
+    expect(events.some((e) => e.phase === "agent")).toBe(true);
+    expect(events.some((e) => e.phase === "complete")).toBe(true);
     unsubscribe();
   });
 
@@ -322,7 +322,7 @@ describe("AuditWorker", () => {
     expect(existsSync(row.pdf_path)).toBe(true);
     const bytes = readFileSync(row.pdf_path);
     expect(bytes.subarray(0, 5).toString()).toBe("%PDF-");
-    expect(events.some((e) => e.type === "rendering")).toBe(true);
+    expect(events.some((e) => e.phase === "rendering")).toBe(true);
   });
 
   it("records the real per-backend model label (not the SDK's internal model tag) in the report and the DB", async () => {
@@ -435,7 +435,7 @@ describe("AuditWorker", () => {
 
     const row = await waitForStatus(db, auditId);
     expect(row.status).toBe("complete");
-    expect(events.some((e) => e.type === "signing")).toBe(true);
+    expect(events.some((e) => e.phase === "signing")).toBe(true);
 
     // Bundle file exists and is a real zip.
     expect(row.bundle_path).toBeTruthy();
@@ -602,6 +602,119 @@ describe("AuditWorker", () => {
       const manifest = JSON.parse(row.manifest_json);
       expect(manifest.providers[0].confidentialityTier).toBe("confidential-inference-trusted");
       expect(manifest.confidentialityTier).toBe("confidential-inference-trusted");
+    });
+  });
+
+  describe("cancellation", () => {
+    it("cancels a still-queued job synchronously without affecting the running job", async () => {
+      const { db, auditId: id1 } = setupDb();
+      const id2 = insertAudit(db);
+      const workDir = tmpDir("worker-workdir-");
+      const cloneRepo = vi.fn(async () => ({ dir: tmpDir("worker-clone-"), commit: "c" }));
+      const runAudit = vi.fn(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        return { findings: [], agents: [], costUsd: 0, rawResult: "[]" };
+      });
+      const worker = new AuditWorker({ db, workDir, cloneRepo: cloneRepo as any, runAudit: runAudit as any, ...fakeRenderDeps() });
+
+      worker.enqueue(baseJob({ auditId: id1 }));
+      worker.enqueue(baseJob({ auditId: id2 }));
+
+      const result = worker.cancel(id2);
+      expect(result).toBe("cancelled");
+
+      const row2 = db.prepare("SELECT * FROM audits WHERE id=?").get(id2) as any;
+      expect(row2.status).toBe("cancelled");
+      expect(row2.error).toBe("cancelled by user");
+
+      const row1 = await waitForStatus(db, id1);
+      expect(row1.status).toBe("complete");
+    });
+
+    it("cancels the currently-running job and keeps the SAME worker's queue moving", async () => {
+      const { db, auditId: id1 } = setupDb();
+      const id2 = insertAudit(db);
+      const workDir = tmpDir("worker-workdir-");
+      const cloneRepo = vi.fn(async () => ({ dir: tmpDir("worker-clone-"), commit: "c" }));
+
+      let releaseStarted: () => void;
+      const started = new Promise<void>((resolve) => {
+        releaseStarted = resolve;
+      });
+      let callCount = 0;
+      const runAudit = vi.fn((opts: any) => {
+        callCount++;
+        if (callCount === 1) {
+          releaseStarted();
+          return new Promise((_resolve, reject) => {
+            opts.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+          });
+        }
+        return Promise.resolve({ findings: [], agents: [], costUsd: 0, rawResult: "[]" });
+      });
+      const worker = new AuditWorker({ db, workDir, cloneRepo: cloneRepo as any, runAudit: runAudit as any, ...fakeRenderDeps() });
+
+      worker.enqueue(baseJob({ auditId: id1 }));
+      await started;
+
+      expect(worker.cancel(id1)).toBe("cancelled");
+
+      const row1 = await waitForStatus(db, id1);
+      expect(row1.status).toBe("cancelled");
+      expect(row1.error).toBe("cancelled by user");
+      expect(worker.getCurrentJobKey()).toBeNull();
+
+      worker.enqueue(baseJob({ auditId: id2 }));
+      const row2 = await waitForStatus(db, id2);
+      expect(row2.status).toBe("complete");
+    });
+  });
+
+  describe("audit_events durability", () => {
+    it("persists a durable, strictly-increasing sequence of lifecycle events for a normal run", async () => {
+      const { db, auditId } = setupDb();
+      const workDir = tmpDir("worker-workdir-");
+      const cloneRepo = vi.fn(async () => ({ dir: tmpDir("worker-clone-"), commit: "c" }));
+      const runAudit = vi.fn(async (opts: any) => {
+        opts.onProgress?.({ type: "subagent-started", detail: "1" });
+        opts.onProgress?.({ type: "done" });
+        return { findings: [], agents: [], costUsd: 0, rawResult: "[]" };
+      });
+      const worker = new AuditWorker({ db, workDir, cloneRepo: cloneRepo as any, runAudit: runAudit as any, ...fakeRenderDeps() });
+
+      worker.enqueue(baseJob({ auditId }));
+      const row = await waitForStatus(db, auditId);
+      expect(row.status).toBe("complete");
+
+      const events = db
+        .prepare("SELECT seq, phase FROM audit_events WHERE audit_id=? ORDER BY seq")
+        .all(auditId) as { seq: number; phase: string }[];
+
+      const phases = events.map((e) => e.phase);
+      const expectedOrder = [
+        "queued",
+        "cloning",
+        "cloned",
+        "provider-start",
+        "provider-done",
+        "reconciling",
+        "rendering",
+        "signing",
+        "complete",
+      ];
+      let lastIndex = -1;
+      for (const phase of expectedOrder) {
+        const idx = phases.indexOf(phase);
+        expect(idx).toBeGreaterThan(-1);
+        expect(idx).toBeGreaterThan(lastIndex);
+        lastIndex = idx;
+      }
+
+      const seqs = events.map((e) => e.seq);
+      expect(seqs[0]).toBe(1);
+      for (let i = 1; i < seqs.length; i++) {
+        expect(seqs[i]).toBeGreaterThan(seqs[i - 1]);
+      }
     });
   });
 });

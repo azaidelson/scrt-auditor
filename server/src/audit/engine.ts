@@ -16,6 +16,8 @@ export interface AuditEngineOptions {
   agentCount?: number;
   onProgress?: (ev: EngineProgress) => void;
   queryFn?: QueryFn;
+  /** When provided, aborting this signal stops the underlying SDK query. */
+  signal?: AbortSignal;
 }
 
 export interface AuditEngineResult {
@@ -171,6 +173,17 @@ export async function runAudit(opts: AuditEngineOptions): Promise<AuditEngineRes
     maxTurns: 10 + agentCount * 8,
     canUseTool,
   };
+
+  const controller = new AbortController();
+  options.abortController = controller;
+
+  if (opts.signal) {
+    if (opts.signal.aborted) {
+      controller.abort();
+    } else {
+      opts.signal.addEventListener("abort", () => controller.abort());
+    }
+  }
 
   const generator = queryFn({ prompt: buildOrchestratorPrompt(opts.prompt, agentCount), options });
 
