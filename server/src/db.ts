@@ -34,6 +34,15 @@ CREATE TABLE IF NOT EXISTS audits (
   created_at TEXT NOT NULL,
   finished_at TEXT
 );
+CREATE TABLE IF NOT EXISTS audit_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  audit_id INTEGER NOT NULL REFERENCES audits(id),
+  seq INTEGER NOT NULL,
+  ts TEXT NOT NULL,
+  phase TEXT NOT NULL,
+  message TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_events_audit_seq ON audit_events(audit_id, seq);
 `;
 
 export function cleanupOrphanedAudits(db: Db): void {

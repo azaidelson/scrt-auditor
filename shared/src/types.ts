@@ -1,4 +1,4 @@
-export const AUDIT_STATUSES = ["queued", "running", "complete", "failed"] as const;
+export const AUDIT_STATUSES = ["queued", "running", "complete", "failed", "cancelled"] as const;
 export type AuditStatus = (typeof AUDIT_STATUSES)[number];
 
 export const MODELS = ["claude", "openai", "secretai"] as const;
