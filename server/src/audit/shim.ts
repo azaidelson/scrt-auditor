@@ -81,11 +81,23 @@ export function buildShim(opts: ShimOpts): FastifyInstance {
     // path), which does take priority. Inject it there for the claude
     // backend so the real per-job key is what gets sent upstream.
     let body: Buffer | undefined = request.body as Buffer | undefined;
-    if (job.backend === "claude" && body && body.length > 0) {
+    if (body && body.length > 0) {
       try {
         const parsed = JSON.parse(body.toString("utf8"));
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          // Inject the per-job key as LiteLLM's dynamic body-level `api_key` (all backends).
           parsed.api_key = job.key;
+          // The Agent SDK ALWAYS emits Anthropic model ids (claude-*). LiteLLM routes by
+          // the request `model`: for claude we leave it (the `claude-*` wildcard forwards to
+          // Anthropic); for openai/secretai we rewrite it to the backend's LiteLLM model_name
+          // alias so LiteLLM translates Anthropic->OpenAI format and routes to that provider.
+          if (job.backend !== "claude") {
+            parsed.model = job.backend; // "openai" | "secretai"
+            // The SDK sends Anthropic extended-thinking (`thinking`), which LiteLLM maps to
+            // OpenAI `reasoning.effort` — a param gpt-4o / gpt-oss reject with a 400. Strip it
+            // for non-Anthropic backends (they don't support Anthropic-style thinking).
+            delete parsed.thinking;
+          }
           body = Buffer.from(JSON.stringify(parsed), "utf8");
         }
       } catch {

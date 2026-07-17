@@ -23,7 +23,7 @@ model_list:
       model: anthropic/claude-opus-4-8
   - model_name: openai
     litellm_params:
-      model: openai/gpt-4o
+      model: openai/gpt-5
       # Not a real key: the OpenAI-compatible SDK client litellm builds at
       # startup refuses to construct with no api_key at all (openai.OpenAIError),
       # which crashes the whole proxy on boot. This placeholder only lets the
@@ -46,6 +46,10 @@ model_list:
 litellm_settings:
   # Request/header logging must stay off so forwarded BYOK keys never reach logs.
   set_verbose: false
+  # The Agent SDK speaks Anthropic and sends params (e.g. extended-thinking /
+  # reasoning.effort) that some OpenAI/SecretAI models reject. drop_params makes
+  # LiteLLM silently drop provider-unsupported params instead of 400-ing.
+  drop_params: true
 
 general_settings:
   disable_spend_logs: true
