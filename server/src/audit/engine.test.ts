@@ -324,4 +324,28 @@ describe("runAudit", () => {
       })
     ).rejects.toThrow();
   });
+
+  it("wires an already-aborted incoming signal to the SDK abortController and propagates the resulting error", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const signal = controller.signal;
+
+    const queryFn = (params: { prompt: string; options?: any }) => {
+      if (params.options?.abortController?.signal?.aborted) {
+        return (async function* () {
+          throw new Error("aborted");
+        })();
+      }
+      return gen([fakeAssistantMessage("t1"), fakeResult(JSON.stringify([]), 0.001)]) as any;
+    };
+
+    await expect(
+      runAudit({
+        repoDir: "/tmp/some-repo",
+        prompt: "audit",
+        queryFn,
+        signal,
+      })
+    ).rejects.toThrow("aborted");
+  });
 });
