@@ -22,15 +22,57 @@ describe("findingSchema", () => {
 });
 
 describe("auditRequestSchema", () => {
-  const base = { repoUrl: "https://github.com/a/b", model: "claude", apiKey: "k", prompt: "audit" };
+  const base = {
+    repoUrl: "https://github.com/a/b",
+    prompt: "audit",
+    providers: [{ backend: "claude", apiKey: "k", agentCount: 2 }],
+  };
   it("accepts a valid request without a github token", () => {
     expect(auditRequestSchema.parse(base)).toMatchObject(base);
   });
   it("accepts an optional github token", () => {
     expect(auditRequestSchema.parse({ ...base, githubToken: "ghp_x" }).githubToken).toBe("ghp_x");
   });
-  it("rejects an empty apiKey and an unknown model", () => {
-    expect(() => auditRequestSchema.parse({ ...base, apiKey: "" })).toThrow();
-    expect(() => auditRequestSchema.parse({ ...base, model: "grok" })).toThrow();
+  it("rejects an empty providers array", () => {
+    expect(() => auditRequestSchema.parse({ ...base, providers: [] })).toThrow();
+  });
+  it("rejects more than 3 providers", () => {
+    const providers = [
+      { backend: "claude", apiKey: "k", agentCount: 1 },
+      { backend: "openai", apiKey: "k", agentCount: 1 },
+      { backend: "secretai", apiKey: "k", agentCount: 1 },
+      { backend: "claude", apiKey: "k", agentCount: 1 },
+    ];
+    expect(() => auditRequestSchema.parse({ ...base, providers })).toThrow();
+  });
+  it("rejects duplicate backends across providers", () => {
+    const providers = [
+      { backend: "claude", apiKey: "k", agentCount: 1 },
+      { backend: "claude", apiKey: "k2", agentCount: 1 },
+    ];
+    expect(() => auditRequestSchema.parse({ ...base, providers })).toThrow();
+  });
+  it("accepts multiple distinct backends", () => {
+    const providers = [
+      { backend: "claude", apiKey: "k", agentCount: 1 },
+      { backend: "openai", apiKey: "k2", agentCount: 2 },
+    ];
+    expect(auditRequestSchema.parse({ ...base, providers }).providers).toHaveLength(2);
+  });
+  it("rejects an empty apiKey and an unknown backend", () => {
+    expect(() =>
+      auditRequestSchema.parse({ ...base, providers: [{ backend: "claude", apiKey: "", agentCount: 1 }] })
+    ).toThrow();
+    expect(() =>
+      auditRequestSchema.parse({ ...base, providers: [{ backend: "grok", apiKey: "k", agentCount: 1 }] })
+    ).toThrow();
+  });
+  it("rejects an agentCount of 0 or above 5", () => {
+    expect(() =>
+      auditRequestSchema.parse({ ...base, providers: [{ backend: "claude", apiKey: "k", agentCount: 0 }] })
+    ).toThrow();
+    expect(() =>
+      auditRequestSchema.parse({ ...base, providers: [{ backend: "claude", apiKey: "k", agentCount: 6 }] })
+    ).toThrow();
   });
 });

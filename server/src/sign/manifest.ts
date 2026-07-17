@@ -45,6 +45,12 @@ export interface BuildManifestInput {
   model: ModelBackend;
   modelId: string;
   modelEndpoint: string;
+  providers: {
+    backend: ModelBackend;
+    model: string;
+    agentCount: number;
+    confidentialityTier: "confidential-inference-trusted" | "inference-off-tee";
+  }[];
   agents: { role: string; area?: string; modelId: string }[];
   createdAt: string;
 }
@@ -72,6 +78,7 @@ export function buildManifest(input: BuildManifestInput): { manifest: Manifest; 
     modelId: input.modelId,
     modelEndpoint: input.modelEndpoint,
     confidentialityTier,
+    providers: input.providers,
     agents: input.agents,
     createdAt: input.createdAt,
   });

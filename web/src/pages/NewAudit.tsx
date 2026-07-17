@@ -6,7 +6,6 @@ import { AppShell } from "../ui/AppShell.js";
 import { Card } from "../ui/Card.js";
 import { Field } from "../ui/Field.js";
 import { Input } from "../ui/Input.js";
-import { Select } from "../ui/Select.js";
 import { Textarea } from "../ui/Textarea.js";
 import { Button } from "../ui/Button.js";
 
@@ -18,28 +17,80 @@ const NAV_LINKS = [
   { to: "/verify", label: "Verify a bundle" },
 ];
 
+type Backend = "claude" | "openai" | "secretai";
+
+interface ProviderRowState {
+  enabled: boolean;
+  apiKey: string;
+  agentCount: number;
+}
+
+const PROVIDERS: { backend: Backend; label: string }[] = [
+  { backend: "claude", label: "Claude" },
+  { backend: "openai", label: "OpenAI" },
+  { backend: "secretai", label: "SecretAI · gpt-oss" },
+];
+
+function initialProviderState(): Record<Backend, ProviderRowState> {
+  return {
+    claude: { enabled: false, apiKey: "", agentCount: 1 },
+    openai: { enabled: false, apiKey: "", agentCount: 1 },
+    secretai: { enabled: false, apiKey: "", agentCount: 1 },
+  };
+}
+
+function clampAgentCount(value: number): number {
+  if (!Number.isFinite(value)) return 1;
+  return Math.min(5, Math.max(1, Math.round(value)));
+}
+
 export function NewAudit({ user, onLogout }: { user: PublicUser; onLogout: () => void }) {
   const [repoUrl, setRepoUrl] = useState("");
-  const [model, setModel] = useState("claude");
-  const [apiKey, setApiKey] = useState("");
   const [prompt, setPrompt] = useState(DEFAULT_PROMPT);
   const [isPrivate, setIsPrivate] = useState(false);
   const [githubToken, setGithubToken] = useState("");
+  const [providerState, setProviderState] = useState<Record<Backend, ProviderRowState>>(initialProviderState);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const nav = useNavigate();
 
+  function updateProvider(backend: Backend, patch: Partial<ProviderRowState>) {
+    setProviderState((prev) => ({ ...prev, [backend]: { ...prev[backend], ...patch } }));
+  }
+
   async function submit(e: FormEvent) {
     e.preventDefault();
     setError(null);
+
+    const enabled = PROVIDERS.filter((p) => providerState[p.backend].enabled);
+    if (enabled.length === 0) {
+      setError("Enable at least one provider.");
+      return;
+    }
+    for (const p of enabled) {
+      const state = providerState[p.backend];
+      if (!state.apiKey.trim()) {
+        setError(`Enter an API key for ${p.label}.`);
+        return;
+      }
+      if (!Number.isInteger(state.agentCount) || state.agentCount < 1 || state.agentCount > 5) {
+        setError(`Agent count for ${p.label} must be between 1 and 5.`);
+        return;
+      }
+    }
+
     setSubmitting(true);
     try {
+      const providers = enabled.map((p) => ({
+        backend: p.backend,
+        apiKey: providerState[p.backend].apiKey,
+        agentCount: providerState[p.backend].agentCount,
+      }));
       const { id } = await createAudit({
         repoUrl,
-        model,
-        apiKey,
         prompt,
         githubToken: isPrivate && githubToken ? githubToken : undefined,
+        providers,
       });
       nav(`/audits/${id}`);
     } catch (err) {
@@ -68,38 +119,87 @@ export function NewAudit({ user, onLogout }: { user: PublicUser; onLogout: () =>
             )}
           </Field>
 
-          <Field label="Model">
-            {(props) => (
-              <Select {...props} value={model} onChange={(e) => setModel(e.target.value)}>
-                <option value="claude">Claude</option>
-                <option value="openai" disabled>
-                  OpenAI (coming soon)
-                </option>
-                <option value="secretai" disabled>
-                  SecretAI · gpt-oss (coming soon)
-                </option>
-              </Select>
-            )}
-          </Field>
-
-          <Field label="API key" helper="Your key is used only for this audit and never stored">
-            {(props) => (
-              <Input
-                {...props}
-                type="password"
-                autoComplete="off"
-                value={apiKey}
-                onChange={(e) => setApiKey(e.target.value)}
-                required
-              />
-            )}
-          </Field>
-
           <Field label="Prompt">
             {(props) => (
               <Textarea {...props} rows={4} value={prompt} onChange={(e) => setPrompt(e.target.value)} required />
             )}
           </Field>
+
+          <div className="ui-field">
+            <span className="ui-field__label">Providers</span>
+            <div className="u-stack" style={{ gap: "0.75rem" }}>
+              {PROVIDERS.map((p) => {
+                const state = providerState[p.backend];
+                return (
+                  <div
+                    key={p.backend}
+                    className={["ui-provider-row", state.enabled ? "" : "ui-provider-row--disabled"]
+                      .filter(Boolean)
+                      .join(" ")}
+                  >
+                    <label className="ui-provider-row__header">
+                      <input
+                        type="checkbox"
+                        checked={state.enabled}
+                        onChange={(e) => updateProvider(p.backend, { enabled: e.target.checked })}
+                      />
+                      <span>{p.label}</span>
+                    </label>
+                    {state.enabled && (
+                      <div className="ui-provider-row__fields">
+                        <Field label={`${p.label} API key`}>
+                          {(props) => (
+                            <Input
+                              {...props}
+                              type="password"
+                              autoComplete="off"
+                              value={state.apiKey}
+                              onChange={(e) => updateProvider(p.backend, { apiKey: e.target.value })}
+                            />
+                          )}
+                        </Field>
+                        <Field label={`${p.label} agents`}>
+                          {(props) => (
+                            <div className="ui-stepper">
+                              <button
+                                type="button"
+                                className="ui-btn ui-btn--ghost ui-btn--sm"
+                                aria-label={`Decrease ${p.label} agents`}
+                                disabled={state.agentCount <= 1}
+                                onClick={() => updateProvider(p.backend, { agentCount: clampAgentCount(state.agentCount - 1) })}
+                              >
+                                &minus;
+                              </button>
+                              <input
+                                {...props}
+                                type="number"
+                                min={1}
+                                max={5}
+                                className="ui-input ui-stepper__input"
+                                value={state.agentCount}
+                                onChange={(e) =>
+                                  updateProvider(p.backend, { agentCount: clampAgentCount(Number(e.target.value)) })
+                                }
+                              />
+                              <button
+                                type="button"
+                                className="ui-btn ui-btn--ghost ui-btn--sm"
+                                aria-label={`Increase ${p.label} agents`}
+                                disabled={state.agentCount >= 5}
+                                onClick={() => updateProvider(p.backend, { agentCount: clampAgentCount(state.agentCount + 1) })}
+                              >
+                                +
+                              </button>
+                            </div>
+                          )}
+                        </Field>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
 
           <div>
             <button
@@ -133,7 +233,8 @@ export function NewAudit({ user, onLogout }: { user: PublicUser; onLogout: () =>
             Start audit
           </Button>
           <p className="u-text-sm u-muted">
-            Runs in confidential compute — your API key is used only for this audit and is never stored.
+            Each enabled provider runs its agents as its own independent pass. API keys are used only for this audit
+            and are never stored.
           </p>
         </form>
       </Card>

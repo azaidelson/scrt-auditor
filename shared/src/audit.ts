@@ -15,11 +15,24 @@ export const findingSchema = z.object({
 });
 export type Finding = z.infer<typeof findingSchema>;
 
+export const providerSpecSchema = z.object({
+  backend: z.enum(MODELS),
+  apiKey: z.string().min(1).max(500),
+  agentCount: z.number().int().min(1).max(5),
+});
+export type ProviderSpec = z.infer<typeof providerSpecSchema>;
+
 export const auditRequestSchema = z.object({
   repoUrl: z.string().min(1).max(2000),
-  model: z.enum(MODELS),
-  apiKey: z.string().min(1).max(500),
   prompt: z.string().min(1).max(20000),
   githubToken: z.string().min(1).max(500).optional(),
+  providers: z
+    .array(providerSpecSchema)
+    .min(1)
+    .max(3)
+    .refine(
+      (arr) => new Set(arr.map((p) => p.backend)).size === arr.length,
+      "each backend may appear at most once"
+    ),
 });
 export type AuditRequest = z.infer<typeof auditRequestSchema>;

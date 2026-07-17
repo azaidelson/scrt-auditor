@@ -258,6 +258,61 @@ describe("runAudit", () => {
     expect(result.costUsd).toBe(0.05);
   });
 
+  it("instructs the orchestrator to spawn the requested agentCount and returns that many security-auditor agents", async () => {
+    let capturedPrompt = "";
+    const queryFn = (params: { prompt: string; options?: any }) => {
+      capturedPrompt = params.prompt;
+      return gen([
+        fakeAssistantMessage("t1"),
+        fakeResult(
+          JSON.stringify([
+            {
+              severity: "medium",
+              title: "Some finding",
+              location: "a.js:1",
+              description: "d",
+              recommendation: "r",
+            },
+          ]),
+          0.03
+        ),
+      ]) as any;
+    };
+
+    const result = await runAudit({
+      repoDir: "/tmp/some-repo",
+      prompt: "audit for injection vulnerabilities",
+      agentCount: 3,
+      queryFn,
+    });
+
+    expect(capturedPrompt).toContain("3");
+    expect(capturedPrompt).toMatch(/security-auditor/);
+    expect(result.findings).toHaveLength(1);
+    expect(result.agents).toEqual([
+      "orchestrator:sonnet",
+      "security-auditor:sonnet",
+      "security-auditor:sonnet",
+      "security-auditor:sonnet",
+    ]);
+  });
+
+  it("defaults to a single security-auditor agent when agentCount is omitted", async () => {
+    const queryFn = () =>
+      gen([
+        fakeAssistantMessage("t1"),
+        fakeResult(JSON.stringify([]), 0.001),
+      ]) as any;
+
+    const result = await runAudit({
+      repoDir: "/tmp/some-repo",
+      prompt: "audit",
+      queryFn,
+    });
+
+    expect(result.agents).toEqual(["orchestrator:sonnet", "security-auditor:sonnet"]);
+  });
+
   it("throws when no successful result message ever arrives", async () => {
     const queryFn = () => gen([fakeAssistantMessage("t1")]) as any;
 

@@ -15,6 +15,9 @@ describe("manifestSchema", () => {
     modelId: "claude-opus-4",
     modelEndpoint: "https://api.anthropic.com",
     confidentialityTier: "inference-off-tee",
+    providers: [
+      { backend: "claude", model: "claude-opus-4-8", agentCount: 2, confidentialityTier: "inference-off-tee" },
+    ],
     agents: [
       { role: "orchestrator", modelId: "claude-opus-4" },
       { role: "subagent", area: "src/auth", modelId: "claude-opus-4" },
@@ -36,5 +39,20 @@ describe("manifestSchema", () => {
     expect(() =>
       manifestSchema.parse({ ...valid, confidentialityTier: "fully-confidential" }),
     ).toThrow();
+  });
+
+  it("rejects an empty providers array", () => {
+    expect(() => manifestSchema.parse({ ...valid, providers: [] })).toThrow();
+  });
+
+  it("accepts multiple providers", () => {
+    const multi = {
+      ...valid,
+      providers: [
+        { backend: "claude", model: "claude-opus-4-8", agentCount: 2, confidentialityTier: "inference-off-tee" },
+        { backend: "secretai", model: "gpt-oss:120b", agentCount: 1, confidentialityTier: "confidential-inference-trusted" },
+      ],
+    };
+    expect(manifestSchema.parse(multi).providers).toHaveLength(2);
   });
 });

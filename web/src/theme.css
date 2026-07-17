@@ -483,6 +483,63 @@ button {
   border-color: var(--danger);
 }
 
+/* ---------- Provider rows (New audit) ---------- */
+.ui-provider-row {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: var(--space-md);
+  transition: opacity var(--transition-base), border-color var(--transition-base);
+}
+
+.ui-provider-row--disabled {
+  opacity: 0.55;
+}
+
+.ui-provider-row__header {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ui-provider-row__header input[type="checkbox"] {
+  width: 1.05rem;
+  height: 1.05rem;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.ui-provider-row__fields {
+  display: flex;
+  gap: 1rem;
+  flex-wrap: wrap;
+  margin-top: var(--space-md);
+}
+
+.ui-provider-row__fields > *:first-child {
+  flex: 1 1 220px;
+}
+
+.ui-stepper {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.ui-stepper__input {
+  width: 3.5rem;
+  text-align: center;
+  padding: 0.5rem 0.4rem;
+  -moz-appearance: textfield;
+}
+
+.ui-stepper__input::-webkit-outer-spin-button,
+.ui-stepper__input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
 /* ---------- Badge ---------- */
 .ui-badge {
   display: inline-flex;

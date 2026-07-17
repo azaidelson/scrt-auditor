@@ -46,9 +46,8 @@ describe("api client", () => {
       .mockResolvedValue(new Response(JSON.stringify({ id: 42 }), { status: 201 }));
     const result = await createAudit({
       repoUrl: "https://github.com/example/repo",
-      model: "claude",
-      apiKey: "sk-test",
       prompt: "audit this repo",
+      providers: [{ backend: "claude", apiKey: "sk-test", agentCount: 1 }],
     });
     expect(result).toEqual({ id: 42 });
     const [url, init] = fetchMock.mock.calls[0];

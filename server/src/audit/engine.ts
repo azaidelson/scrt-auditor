@@ -12,6 +12,8 @@ export type QueryFn = (params: { prompt: string; options?: Options }) => Query;
 export interface AuditEngineOptions {
   repoDir: string;
   prompt: string;
+  /** Number of security-auditor subagents to spawn for this pass. Defaults to 1. */
+  agentCount?: number;
   onProgress?: (ev: EngineProgress) => void;
   queryFn?: QueryFn;
 }
@@ -35,16 +37,19 @@ to the audit request you are given. For every issue found, report it as a JSON o
 severity (one of critical|high|medium|low|info), title, location, description, and recommendation. Do
 not modify any files - you are read-only.`;
 
-function buildOrchestratorPrompt(userPrompt: string): string {
-  return `You are auditing a codebase for security vulnerabilities. Delegate the investigation to the
-"security-auditor" subagent (via the Agent tool) so it can read and search the repository. The audit
-should cover the following request:
+function buildOrchestratorPrompt(userPrompt: string, agentCount: number): string {
+  const plural = agentCount === 1 ? "subagent" : "subagents";
+  return `You are auditing a codebase for security vulnerabilities. Spawn EXACTLY ${agentCount}
+"security-auditor" ${plural} (via the Agent tool), each investigating a distinct partition or aspect of
+the repository (for example, a different directory, module, or vulnerability class) so their
+investigations do not overlap. The audit should cover the following request:
 
 ${userPrompt}
 
-Once the security-auditor subagent has finished investigating, reply with ONLY a JSON array of findings,
-where each finding is an object with the fields: severity (one of critical|high|medium|low|info), title,
-location, description, and recommendation. Do not include any other prose outside the JSON array.`;
+Once all ${agentCount} security-auditor ${plural} have finished investigating, combine their findings and
+reply with ONLY a JSON array of findings, where each finding is an object with the fields: severity (one of
+critical|high|medium|low|info), title, location, description, and recommendation. Do not include any other
+prose outside the JSON array.`;
 }
 
 /**
@@ -134,6 +139,7 @@ function extractJsonArrayText(text: string): string | null {
 
 export async function runAudit(opts: AuditEngineOptions): Promise<AuditEngineResult> {
   const queryFn = opts.queryFn ?? (query as unknown as QueryFn);
+  const agentCount = opts.agentCount ?? 1;
 
   const canUseTool: CanUseTool = async (toolName) => {
     if ((READ_ONLY_TOOLS as readonly string[]).includes(toolName)) {
@@ -162,11 +168,11 @@ export async function runAudit(opts: AuditEngineOptions): Promise<AuditEngineRes
       },
     },
     forwardSubagentText: true,
-    maxTurns: 30,
+    maxTurns: 10 + agentCount * 8,
     canUseTool,
   };
 
-  const generator = queryFn({ prompt: buildOrchestratorPrompt(opts.prompt), options });
+  const generator = queryFn({ prompt: buildOrchestratorPrompt(opts.prompt, agentCount), options });
 
   let lastSuccess: Extract<SDKMessage, { type: "result"; subtype: "success" }> | undefined;
 
@@ -192,7 +198,10 @@ export async function runAudit(opts: AuditEngineOptions): Promise<AuditEngineRes
 
   return {
     findings,
-    agents: [`orchestrator:${ENGINE_MODEL}`, `security-auditor:${ENGINE_MODEL}`],
+    agents: [
+      `orchestrator:${ENGINE_MODEL}`,
+      ...Array.from({ length: agentCount }, () => `security-auditor:${ENGINE_MODEL}`),
+    ],
     costUsd: lastSuccess.total_cost_usd ?? 0,
     rawResult: lastSuccess.result,
     modelId: ENGINE_MODEL,
