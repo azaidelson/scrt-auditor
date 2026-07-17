@@ -1,12 +1,14 @@
 import type { FastifyInstance } from "fastify";
 import { existsSync, createReadStream } from "node:fs";
-import { auditRequestSchema } from "@auditor/shared";
+import { auditRequestSchema, type ModelBackend } from "@auditor/shared";
 import type { Db } from "../db.js";
 import { makeRequireAuth, type AuthDeps } from "../auth/routes.js";
+import { getProviderKey } from "../keys/store.js";
 import type { AuditWorker, AuditEvent } from "./worker.js";
 
 export interface AuditRoutesDeps extends AuthDeps {
   worker: AuditWorker;
+  kek: Buffer;
 }
 
 interface AuditRow {
@@ -34,7 +36,7 @@ function getOwnedAudit(db: Db, id: number, userId: number): AuditRow | undefined
 }
 
 export function registerAuditRoutes(app: FastifyInstance, deps: AuditRoutesDeps): void {
-  const { db, worker } = deps;
+  const { db, worker, kek } = deps;
   const requireAuth = makeRequireAuth(deps);
 
   app.post("/api/audits", { preHandler: requireAuth }, async (request, reply) => {
@@ -43,6 +45,15 @@ export function registerAuditRoutes(app: FastifyInstance, deps: AuditRoutesDeps)
     const { repoUrl, prompt, githubToken, providers } = parsed.data;
     const userId = request.user!.userId;
     const firstBackend = providers[0].backend;
+
+    const resolvedProviders: { backend: ModelBackend; apiKey: string; agentCount: number }[] = [];
+    for (const p of providers) {
+      const key = p.apiKey ?? getProviderKey(db, kek, userId, p.backend);
+      if (!key) {
+        return reply.code(400).send({ error: `no API key for ${p.backend} (paste one or save it in Settings)` });
+      }
+      resolvedProviders.push({ backend: p.backend, apiKey: key, agentCount: p.agentCount });
+    }
 
     const createdAt = new Date().toISOString();
     const info = db
@@ -57,7 +68,7 @@ export function registerAuditRoutes(app: FastifyInstance, deps: AuditRoutesDeps)
       repoUrl,
       prompt,
       githubToken,
-      providers: providers.map((p) => ({ backend: p.backend, apiKey: p.apiKey, agentCount: p.agentCount })),
+      providers: resolvedProviders,
     });
 
     return reply.code(201).send({ id });

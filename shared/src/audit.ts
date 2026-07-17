@@ -17,7 +17,7 @@ export type Finding = z.infer<typeof findingSchema>;
 
 export const providerSpecSchema = z.object({
   backend: z.enum(MODELS),
-  apiKey: z.string().min(1).max(500),
+  apiKey: z.string().min(1).max(500).optional(),
   agentCount: z.number().int().min(1).max(5),
 });
 export type ProviderSpec = z.infer<typeof providerSpecSchema>;

@@ -6,6 +6,8 @@ import type { FastifyInstance } from "fastify";
 import { openDb, getOrCreateJwtSecret, type Db } from "../db.js";
 import { buildApp } from "../app.js";
 import { AuditWorker } from "./worker.js";
+import { setProviderKey } from "../keys/store.js";
+import { getOrCreateKek } from "../keys/crypto.js";
 
 const dirsToClean: string[] = [];
 function tmpDir(prefix: string): string {
@@ -499,5 +501,79 @@ describe("audit routes", () => {
     });
     expect(res.statusCode).toBe(404);
     expect(res.json()).toEqual({ error: "bundle not ready" });
+  });
+
+  it("POST /api/audits with no apiKey and no saved key for that backend 400s mentioning the backend", async () => {
+    const { app } = makeApp();
+    const cookie = await registerUser(app, "a@example.com");
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/audits",
+      headers: { cookie },
+      payload: {
+        ...validBody,
+        providers: [{ backend: "claude", agentCount: 1 }],
+      },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error).toContain("claude");
+  });
+
+  it("POST /api/audits resolves a saved key when apiKey is omitted, and the worker sees the decrypted plaintext", async () => {
+    let capturedKey: { backend: string; key: string } | null | undefined;
+    const runAudit = vi.fn(async () => {
+      capturedKey = worker.getCurrentJobKey();
+      return { findings: [finding], agents: ["orchestrator:sonnet"], costUsd: 0.1, rawResult: "[]" };
+    });
+    const { app, db, worker } = makeApp({ runAudit });
+    const cookie = await registerUser(app, "a@example.com");
+    const { id: userId } = db.prepare("SELECT id FROM users WHERE email=?").get("a@example.com") as {
+      id: number;
+    };
+    const kek = getOrCreateKek(db);
+    const plaintextKey = "sk-saved-secret-key";
+    setProviderKey(db, kek, userId, "claude", plaintextKey);
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/audits",
+      headers: { cookie },
+      payload: {
+        ...validBody,
+        providers: [{ backend: "claude", agentCount: 1 }],
+      },
+    });
+    expect(res.statusCode).toBe(201);
+    const { id } = res.json();
+
+    await waitForStatus(app, cookie, id);
+    expect(capturedKey?.key).toBe(plaintextKey);
+    expect(capturedKey?.backend).toBe("claude");
+  });
+
+  it("POST /api/audits resolves two saved keys across two backends when both omit apiKey", async () => {
+    const { app, db } = makeApp();
+    const cookie = await registerUser(app, "a@example.com");
+    const { id: userId } = db.prepare("SELECT id FROM users WHERE email=?").get("a@example.com") as {
+      id: number;
+    };
+    const kek = getOrCreateKek(db);
+    setProviderKey(db, kek, userId, "claude", "sk-claude-key");
+    setProviderKey(db, kek, userId, "openai", "sk-openai-key");
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/audits",
+      headers: { cookie },
+      payload: {
+        ...validBody,
+        providers: [
+          { backend: "claude", agentCount: 1 },
+          { backend: "openai", agentCount: 1 },
+        ],
+      },
+    });
+    expect(res.statusCode).toBe(201);
   });
 });
