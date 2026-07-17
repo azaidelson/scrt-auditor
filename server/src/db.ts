@@ -43,6 +43,17 @@ CREATE TABLE IF NOT EXISTS audit_events (
   message TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_events_audit_seq ON audit_events(audit_id, seq);
+CREATE TABLE IF NOT EXISTS provider_keys (
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  backend TEXT NOT NULL,
+  ciphertext TEXT NOT NULL,
+  iv TEXT NOT NULL,
+  tag TEXT NOT NULL,
+  last4 TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (user_id, backend)
+);
 `;
 
 export function cleanupOrphanedAudits(db: Db): void {
