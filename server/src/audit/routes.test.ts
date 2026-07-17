@@ -90,9 +90,8 @@ function waitForStatus(
 
 const validBody = {
   repoUrl: "https://github.com/x/y",
-  model: "claude",
-  apiKey: "sk-test-secret-key",
   prompt: "audit this repo",
+  providers: [{ backend: "claude", apiKey: "sk-test-secret-key", agentCount: 1 }],
 };
 
 describe("audit routes", () => {
@@ -137,13 +136,13 @@ describe("audit routes", () => {
     // No column anywhere should hold the api key.
     const values = Object.values(row).map((v) => (v == null ? "" : String(v)));
     for (const v of values) {
-      expect(v).not.toContain(validBody.apiKey);
+      expect(v).not.toContain(validBody.providers[0].apiKey);
     }
     const columns = Object.keys(row);
     expect(columns.join(",")).not.toMatch(/apiKey|api_key|githubToken|github_token/i);
   });
 
-  it("POST /api/audits rejects non-claude backends with a clear 400, but claude still 201s", async () => {
+  it("POST /api/audits accepts multiple distinct-backend providers and 201s", async () => {
     const { app } = makeApp();
     const cookie = await registerUser(app, "a@example.com");
 
@@ -151,30 +150,55 @@ describe("audit routes", () => {
       method: "POST",
       url: "/api/audits",
       headers: { cookie },
-      payload: { ...validBody, model: "openai" },
+      payload: {
+        ...validBody,
+        providers: [
+          { backend: "claude", apiKey: "k1", agentCount: 1 },
+          { backend: "openai", apiKey: "k2", agentCount: 2 },
+        ],
+      },
     });
-    expect(res.statusCode).toBe(400);
-    expect(res.json()).toEqual({
-      error: "Only the 'claude' backend is supported in this version; OpenAI and SecretAI are coming soon.",
-    });
-
-    const claudeRes = await app.inject({
-      method: "POST",
-      url: "/api/audits",
-      headers: { cookie },
-      payload: { ...validBody, model: "claude" },
-    });
-    expect(claudeRes.statusCode).toBe(201);
+    expect(res.statusCode).toBe(201);
   });
 
-  it("POST /api/audits with an invalid body (bad model) 400s", async () => {
+  it("POST /api/audits with an empty providers array 400s", async () => {
     const { app } = makeApp();
     const cookie = await registerUser(app, "a@example.com");
     const res = await app.inject({
       method: "POST",
       url: "/api/audits",
       headers: { cookie },
-      payload: { ...validBody, model: "not-a-model" },
+      payload: { ...validBody, providers: [] },
+    });
+    expect(res.statusCode).toBe(400);
+  });
+
+  it("POST /api/audits with a duplicate backend across providers 400s", async () => {
+    const { app } = makeApp();
+    const cookie = await registerUser(app, "a@example.com");
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/audits",
+      headers: { cookie },
+      payload: {
+        ...validBody,
+        providers: [
+          { backend: "claude", apiKey: "k1", agentCount: 1 },
+          { backend: "claude", apiKey: "k2", agentCount: 1 },
+        ],
+      },
+    });
+    expect(res.statusCode).toBe(400);
+  });
+
+  it("POST /api/audits with an invalid body (bad backend) 400s", async () => {
+    const { app } = makeApp();
+    const cookie = await registerUser(app, "a@example.com");
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/audits",
+      headers: { cookie },
+      payload: { ...validBody, providers: [{ backend: "not-a-model", apiKey: "k", agentCount: 1 }] },
     });
     expect(res.statusCode).toBe(400);
   });
@@ -269,7 +293,7 @@ describe("audit routes", () => {
 
     const findingsRes = await app.inject({ method: "GET", url: `/api/audits/${id}/findings`, headers: { cookie } });
     expect(findingsRes.statusCode).toBe(200);
-    expect(findingsRes.json()).toEqual({ findings: [finding] });
+    expect(findingsRes.json()).toEqual({ findings: [{ ...finding, discoveredBy: "claude:security-auditor" }] });
   });
 
   it("GET /api/audits/:id/events is an SSE stream for the owner and 404s for a non-owner", async () => {

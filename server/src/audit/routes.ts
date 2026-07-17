@@ -40,28 +40,24 @@ export function registerAuditRoutes(app: FastifyInstance, deps: AuditRoutesDeps)
   app.post("/api/audits", { preHandler: requireAuth }, async (request, reply) => {
     const parsed = auditRequestSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: "invalid audit request" });
-    const { repoUrl, model, apiKey, prompt, githubToken } = parsed.data;
-    if (model !== "claude") {
-      return reply.code(400).send({
-        error: "Only the 'claude' backend is supported in this version; OpenAI and SecretAI are coming soon.",
-      });
-    }
+    const { repoUrl, prompt, githubToken, providers } = parsed.data;
     const userId = request.user!.userId;
+    const firstBackend = providers[0].backend;
 
     const createdAt = new Date().toISOString();
     const info = db
       .prepare(
         "INSERT INTO audits (user_id, repo, model, model_id, prompt, status, created_at) VALUES (?,?,?,?,?,?,?)"
       )
-      .run(userId, repoUrl, model, model, prompt, "queued", createdAt);
+      .run(userId, repoUrl, firstBackend, firstBackend, prompt, "queued", createdAt);
     const id = Number(info.lastInsertRowid);
 
     worker.enqueue({
       auditId: id,
       repoUrl,
-      model,
       prompt,
-      secrets: { backend: model, apiKey, githubToken },
+      githubToken,
+      providers: providers.map((p) => ({ backend: p.backend, apiKey: p.apiKey, agentCount: p.agentCount })),
     });
 
     return reply.code(201).send({ id });

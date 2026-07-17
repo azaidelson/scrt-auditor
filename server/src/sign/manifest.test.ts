@@ -53,6 +53,9 @@ describe("buildManifest", () => {
     prompt: "audit this repo",
     modelId: "claude-opus-4",
     modelEndpoint: "https://api.anthropic.com",
+    providers: [
+      { backend: "claude" as const, model: "claude-opus-4", agentCount: 1, confidentialityTier: "inference-off-tee" as const },
+    ],
     agents: [{ role: "orchestrator", modelId: "claude-opus-4" }],
     createdAt: "2026-07-16T00:00:00.000Z",
   };

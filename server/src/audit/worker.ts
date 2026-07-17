@@ -1,7 +1,7 @@
 import { rmSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
-import { AUDITOR_VERSION, type ModelBackend } from "@auditor/shared";
+import { AUDITOR_VERSION, type ModelBackend, type Finding } from "@auditor/shared";
 import type { Db } from "../db.js";
 import type { Backend } from "./shim.js";
 import { cloneRepo as defaultCloneRepo } from "./clone.js";
@@ -13,18 +13,59 @@ import { makeSigner, type Signer } from "../sign/signer.js";
 import { verifySignature } from "../sign/ed25519.js";
 import { buildBundle } from "../sign/bundle.js";
 
-export interface JobSecrets {
+/** A single provider pass to run as part of an audit job. */
+export interface ProviderJob {
   backend: Backend;
   apiKey: string;
-  githubToken?: string;
+  agentCount: number;
 }
 
 export interface AuditJob {
   auditId: number;
   repoUrl: string;
-  model: ModelBackend;
   prompt: string;
-  secrets: JobSecrets;
+  githubToken?: string;
+  providers: ProviderJob[];
+}
+
+/** Real model label recorded in the manifest/report for each backend tier. */
+const MODEL_LABELS: Record<ModelBackend, string> = {
+  claude: "claude-opus-4-8",
+  openai: "gpt-5",
+  secretai: "gpt-oss:120b",
+};
+
+function confidentialityTierFor(backend: ModelBackend): "confidential-inference-trusted" | "inference-off-tee" {
+  return backend === "secretai" ? "confidential-inference-trusted" : "inference-off-tee";
+}
+
+/**
+ * Merges near-duplicate findings across provider passes: two findings are
+ * considered the same issue when they share a (case-insensitive) title and
+ * an exact location. The first occurrence is kept; when a duplicate is
+ * folded into it, its `discoveredBy` is widened to a comma-joined list of
+ * every backend that independently reported the issue (e.g. "claude,openai").
+ * A finding with no duplicate keeps its original per-pass `discoveredBy`
+ * (`"<backend>:security-auditor"`) untouched. Survivors are re-id'd
+ * sequentially F1..Fn in first-seen order.
+ */
+function mergeFindings(findings: Finding[]): Finding[] {
+  const seen = new Map<string, { finding: Finding; backends: string[] }>();
+  for (const f of findings) {
+    const key = `${f.title.toLowerCase()}|${f.location}`;
+    const backend = f.discoveredBy.split(":")[0];
+    const existing = seen.get(key);
+    if (existing) {
+      if (!existing.backends.includes(backend)) existing.backends.push(backend);
+    } else {
+      seen.set(key, { finding: f, backends: [backend] });
+    }
+  }
+  return Array.from(seen.values()).map(({ finding, backends }, i) => ({
+    ...finding,
+    id: `F${i + 1}`,
+    discoveredBy: backends.length > 1 ? backends.join(",") : finding.discoveredBy,
+  }));
 }
 
 export interface WorkerDeps {
@@ -43,11 +84,13 @@ export type WorkerProgressEvent =
   | { type: "rendering" }
   | { type: "signing" };
 
-/** Replaces every occurrence of the job's secrets in a message with `***`. */
-function redactSecrets(message: string, secrets: JobSecrets): string {
+/** Replaces every occurrence of any of the job's provider keys or its github token with `***`. */
+function redactSecrets(message: string, job: AuditJob): string {
   let out = message;
-  if (secrets.apiKey) out = out.split(secrets.apiKey).join("***");
-  if (secrets.githubToken) out = out.split(secrets.githubToken).join("***");
+  for (const provider of job.providers) {
+    if (provider.apiKey) out = out.split(provider.apiKey).join("***");
+  }
+  if (job.githubToken) out = out.split(job.githubToken).join("***");
   return out;
 }
 
@@ -159,28 +202,48 @@ export class AuditWorker {
       this.db.prepare("UPDATE audits SET status='running' WHERE id=?").run(job.auditId);
       this.emit(job.auditId, { type: "status", status: "running" });
 
-      this.currentKey = { backend: job.secrets.backend, key: job.secrets.apiKey };
-
       const cloned = await this.cloneRepo({
         repoUrl: job.repoUrl,
         destParent: this.workDir,
-        githubToken: job.secrets.githubToken,
+        githubToken: job.githubToken,
       });
       clonedDir = cloned.dir;
       this.db.prepare("UPDATE audits SET commit_hash=? WHERE id=?").run(cloned.commit, job.auditId);
 
-      const result = await this.runAudit({
-        repoDir: cloned.dir,
-        prompt: job.prompt,
-        onProgress: (ev) => this.emit(job.auditId, ev),
-      });
+      // Run one sequential pass per provider - the worker (and the shim it
+      // feeds via getCurrentJobKey) only ever has ONE active key at a time,
+      // so multiple providers in one audit cannot run concurrently.
+      const passFindings: Finding[] = [];
+      const passAgents: { role: string; area?: string; modelId: string }[] = [];
+      for (const provider of job.providers) {
+        this.currentKey = { backend: provider.backend, key: provider.apiKey };
+        try {
+          const result = await this.runAudit({
+            repoDir: cloned.dir,
+            prompt: job.prompt,
+            agentCount: provider.agentCount,
+            onProgress: (ev) => this.emit(job.auditId, ev),
+          });
+          for (const finding of result.findings) {
+            passFindings.push({ ...finding, discoveredBy: `${provider.backend}:security-auditor` });
+          }
+          passAgents.push(...mapAgents(result.agents, MODEL_LABELS[provider.backend]));
+        } finally {
+          // Scrub the in-memory key the instant this pass is done, whatever the outcome.
+          this.currentKey = null;
+        }
+      }
+
+      const mergedFindings = mergeFindings(passFindings);
 
       this.emit(job.auditId, { type: "rendering" });
 
       const auditRow = this.db
         .prepare("SELECT created_at FROM audits WHERE id=?")
         .get(job.auditId) as { created_at?: string } | undefined;
-      const modelId = result.modelId ?? job.model;
+      const firstProvider = job.providers[0];
+      const model = firstProvider.backend;
+      const modelId = MODEL_LABELS[firstProvider.backend];
       const createdAt = auditRow?.created_at ?? now();
 
       let pdfPath: string;
@@ -191,12 +254,12 @@ export class AuditWorker {
           repo: job.repoUrl,
           commit: cloned.commit,
           prompt: job.prompt,
-          model: job.model,
+          model,
           modelId,
           auditorVersion: AUDITOR_VERSION,
-          agents: result.agents,
+          agents: passAgents.map((a) => `${a.role}:${a.modelId}`),
           createdAt,
-          findings: result.findings,
+          findings: mergedFindings,
         };
         const html = this.renderReportHtml(reportData);
         pdf = await this.renderPdf(html);
@@ -214,6 +277,13 @@ export class AuditWorker {
 
       this.emit(job.auditId, { type: "signing" });
 
+      const providers = job.providers.map((p) => ({
+        backend: p.backend,
+        model: MODEL_LABELS[p.backend],
+        agentCount: p.agentCount,
+        confidentialityTier: confidentialityTierFor(p.backend),
+      }));
+
       const { bytes } = buildManifest({
         auditorVersion: AUDITOR_VERSION,
         auditorImageDigest: process.env.AUDITOR_IMAGE_DIGEST ?? "unknown",
@@ -222,10 +292,11 @@ export class AuditWorker {
         repo: job.repoUrl,
         commit: cloned.commit,
         prompt: job.prompt,
-        model: job.model,
+        model,
         modelId,
-        modelEndpoint: modelEndpointFor(job.model),
-        agents: mapAgents(result.agents, modelId),
+        modelEndpoint: modelEndpointFor(model),
+        providers,
+        agents: passAgents,
         createdAt,
       });
 
@@ -251,12 +322,12 @@ export class AuditWorker {
         .prepare(
           "UPDATE audits SET findings_json=?, model_id=?, status='complete', finished_at=? WHERE id=?"
         )
-        .run(JSON.stringify(result.findings), modelId, now(), job.auditId);
+        .run(JSON.stringify(mergedFindings), modelId, now(), job.auditId);
     } catch (err) {
       finalStatus = "failed";
       try {
         const rawMessage = err instanceof Error ? err.message : String(err);
-        const message = redactSecrets(rawMessage, job.secrets);
+        const message = redactSecrets(rawMessage, job);
         this.db
           .prepare("UPDATE audits SET status='failed', error=?, finished_at=? WHERE id=?")
           .run(message, now(), job.auditId);

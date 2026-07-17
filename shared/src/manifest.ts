@@ -14,6 +14,16 @@ export const manifestSchema = z.object({
   modelId: z.string(),
   modelEndpoint: z.string(),
   confidentialityTier: z.enum(["confidential-inference-trusted", "inference-off-tee"]),
+  providers: z
+    .array(
+      z.object({
+        backend: z.enum(MODELS),
+        model: z.string(),
+        agentCount: z.number().int(),
+        confidentialityTier: z.enum(["confidential-inference-trusted", "inference-off-tee"]),
+      }),
+    )
+    .min(1),
   agents: z.array(
     z.object({ role: z.string(), area: z.string().optional(), modelId: z.string() }),
   ),

@@ -61,9 +61,8 @@ afterEach(() => {
 function baseJob(overrides: Partial<AuditJob> & { auditId: number }): AuditJob {
   return {
     repoUrl: "https://github.com/x/y",
-    model: "claude",
     prompt: "audit it",
-    secrets: { backend: "claude", apiKey: "sk-test" },
+    providers: [{ backend: "claude", apiKey: "sk-test", agentCount: 1 }],
     ...overrides,
   };
 }
@@ -76,23 +75,28 @@ function fakeRenderDeps() {
   };
 }
 
+/** A finding shaped as the engine would return it, before the worker tags discoveredBy per-pass. */
+function rawFinding(overrides: Partial<Record<string, unknown>> = {}) {
+  return {
+    id: "F1",
+    severity: "high",
+    title: "t",
+    location: "l",
+    description: "d",
+    recommendation: "r",
+    discoveredBy: "security-auditor",
+    ...overrides,
+  };
+}
+
 describe("AuditWorker", () => {
-  it("completes a job end to end: clone -> audit -> persist findings", async () => {
+  it("completes a job end to end: clone -> audit -> persist findings tagged by backend", async () => {
     const { db, auditId } = setupDb();
     const cloneDir = tmpDir("worker-clone-");
     const workDir = tmpDir("worker-workdir-");
-    const finding = {
-      id: "F1",
-      severity: "high",
-      title: "t",
-      location: "l",
-      description: "d",
-      recommendation: "r",
-      discoveredBy: "security-auditor",
-    };
     const cloneRepo = vi.fn(async () => ({ dir: cloneDir, commit: "abc123" }));
     const runAudit = vi.fn(async () => ({
-      findings: [finding],
+      findings: [rawFinding()],
       agents: ["orchestrator:sonnet"],
       costUsd: 0.1,
       rawResult: "[]",
@@ -104,7 +108,8 @@ describe("AuditWorker", () => {
     const row = await waitForStatus(db, auditId);
     expect(row.status).toBe("complete");
     expect(row.commit_hash).toBe("abc123");
-    expect(JSON.parse(row.findings_json)).toEqual([finding]);
+    const findings = JSON.parse(row.findings_json);
+    expect(findings).toEqual([{ ...rawFinding(), discoveredBy: "claude:security-auditor" }]);
     expect(worker.getCurrentJobKey()).toBeNull();
   });
 
@@ -123,14 +128,14 @@ describe("AuditWorker", () => {
 
     expect(worker.getCurrentJobKey()).toBeNull();
 
-    worker.enqueue(baseJob({ auditId, secrets: { backend: "claude", apiKey: "KEY123" } }));
+    worker.enqueue(baseJob({ auditId, providers: [{ backend: "claude", apiKey: "KEY123", agentCount: 1 }] }));
 
     await waitForStatus(db, auditId);
     expect(observedDuringRun).toEqual({ backend: "claude", key: "KEY123" });
     expect(worker.getCurrentJobKey()).toBeNull();
   });
 
-  it("marks the job failed and redacts secrets from the stored error, without wedging the queue", async () => {
+  it("marks the job failed and redacts the provider key and github token from the stored error, without wedging the queue", async () => {
     const { db, auditId: id1 } = setupDb();
     const id2 = insertAudit(db);
     const workDir = tmpDir("worker-workdir-");
@@ -144,9 +149,13 @@ describe("AuditWorker", () => {
     const worker = new AuditWorker({ db, workDir, cloneRepo: cloneRepo as any, runAudit: runAudit as any, ...fakeRenderDeps() });
 
     worker.enqueue(
-      baseJob({ auditId: id1, secrets: { backend: "claude", apiKey: "k1", githubToken: "ghp_SECRET" } })
+      baseJob({
+        auditId: id1,
+        githubToken: "ghp_SECRET",
+        providers: [{ backend: "claude", apiKey: "k1", agentCount: 1 }],
+      })
     );
-    worker.enqueue(baseJob({ auditId: id2, secrets: { backend: "claude", apiKey: "k2" } }));
+    worker.enqueue(baseJob({ auditId: id2, providers: [{ backend: "claude", apiKey: "k2", agentCount: 1 }] }));
 
     const row1 = await waitForStatus(db, id1);
     expect(row1.status).toBe("failed");
@@ -156,6 +165,35 @@ describe("AuditWorker", () => {
 
     const row2 = await waitForStatus(db, id2);
     expect(row2.status).toBe("complete");
+  });
+
+  it("redacts every provider's api key from the stored error", async () => {
+    const { db, auditId } = setupDb();
+    const workDir = tmpDir("worker-workdir-");
+    const cloneRepo = vi.fn(async () => ({ dir: tmpDir("worker-clone-"), commit: "c" }));
+    const runAudit = vi
+      .fn()
+      .mockImplementationOnce(async () => ({ findings: [], agents: [], costUsd: 0, rawResult: "[]" }))
+      .mockImplementationOnce(async () => {
+        throw new Error("boom sk-claude-KEY1 and also sk-openai-KEY2 leaked");
+      });
+    const worker = new AuditWorker({ db, workDir, cloneRepo: cloneRepo as any, runAudit: runAudit as any, ...fakeRenderDeps() });
+
+    worker.enqueue(
+      baseJob({
+        auditId,
+        providers: [
+          { backend: "claude", apiKey: "sk-claude-KEY1", agentCount: 1 },
+          { backend: "openai", apiKey: "sk-openai-KEY2", agentCount: 1 },
+        ],
+      })
+    );
+
+    const row = await waitForStatus(db, auditId);
+    expect(row.status).toBe("failed");
+    expect(row.error).not.toContain("sk-claude-KEY1");
+    expect(row.error).not.toContain("sk-openai-KEY2");
+    expect(worker.getCurrentJobKey()).toBeNull();
   });
 
   it("processes jobs serially and never overlaps two runs", async () => {
@@ -253,18 +291,9 @@ describe("AuditWorker", () => {
   it("renders and persists a PDF report before marking the job complete", async () => {
     const { db, auditId } = setupDb();
     const workDir = tmpDir("worker-workdir-");
-    const finding = {
-      id: "F1",
-      severity: "high",
-      title: "t",
-      location: "l",
-      description: "d",
-      recommendation: "r",
-      discoveredBy: "security-auditor",
-    };
     const cloneRepo = vi.fn(async () => ({ dir: tmpDir("worker-clone-"), commit: "abc123" }));
     const runAudit = vi.fn(async () => ({
-      findings: [finding],
+      findings: [rawFinding()],
       agents: ["orchestrator:sonnet"],
       costUsd: 0.1,
       rawResult: "[]",
@@ -296,7 +325,7 @@ describe("AuditWorker", () => {
     expect(events.some((e) => e.type === "rendering")).toBe(true);
   });
 
-  it("uses the engine's actual modelId (not the backend tier) in the report and the DB", async () => {
+  it("records the real per-backend model label (not the SDK's internal model tag) in the report and the DB", async () => {
     const { db, auditId } = setupDb();
     const workDir = tmpDir("worker-workdir-");
     const cloneRepo = vi.fn(async () => ({ dir: tmpDir("worker-clone-"), commit: "abc123" }));
@@ -318,45 +347,15 @@ describe("AuditWorker", () => {
       renderPdf: renderPdf as any,
     });
 
-    // job.model is the backend tier ("claude"); the engine's real modelId ("sonnet")
-    // must be what ends up in the report and the DB, not the tier.
-    worker.enqueue(baseJob({ auditId, model: "claude" }));
+    worker.enqueue(baseJob({ auditId, providers: [{ backend: "claude", apiKey: "k", agentCount: 1 }] }));
 
     const row = await waitForStatus(db, auditId);
     expect(row.status).toBe("complete");
-    expect(row.model_id).toBe("sonnet");
+    expect(row.model_id).toBe("claude-opus-4-8");
     expect(renderReportHtml).toHaveBeenCalledTimes(1);
     const reportData = renderReportHtml.mock.calls[0][0] as { model: string; modelId: string };
     expect(reportData.model).toBe("claude");
-    expect(reportData.modelId).toBe("sonnet");
-  });
-
-  it("falls back to job.model for modelId when the engine result omits it", async () => {
-    const { db, auditId } = setupDb();
-    const workDir = tmpDir("worker-workdir-");
-    const cloneRepo = vi.fn(async () => ({ dir: tmpDir("worker-clone-"), commit: "abc123" }));
-    const runAudit = vi.fn(async () => ({
-      findings: [],
-      agents: [],
-      costUsd: 0,
-      rawResult: "[]",
-    }));
-    const renderReportHtml = vi.fn(() => "<html>report</html>");
-    const renderPdf = vi.fn(async () => Buffer.from("%PDF-1.4 fake"));
-    const worker = new AuditWorker({
-      db,
-      workDir,
-      cloneRepo: cloneRepo as any,
-      runAudit: runAudit as any,
-      renderReportHtml: renderReportHtml as any,
-      renderPdf: renderPdf as any,
-    });
-
-    worker.enqueue(baseJob({ auditId, model: "claude" }));
-
-    const row = await waitForStatus(db, auditId);
-    expect(row.status).toBe("complete");
-    expect(row.model_id).toBe("claude");
+    expect(reportData.modelId).toBe("claude-opus-4-8");
   });
 
   it("fails the job when PDF rendering throws, without leaking secrets, and still processes the next job", async () => {
@@ -381,7 +380,9 @@ describe("AuditWorker", () => {
       renderPdf: renderPdf as any,
     });
 
-    worker.enqueue(baseJob({ auditId: id1, secrets: { backend: "claude", apiKey: "sk-live-TOPSECRET" } }));
+    worker.enqueue(
+      baseJob({ auditId: id1, providers: [{ backend: "claude", apiKey: "sk-live-TOPSECRET", agentCount: 1 }] })
+    );
     worker.enqueue(baseJob({ auditId: id2 }));
 
     const row1 = await waitForStatus(db, id1);
@@ -446,7 +447,10 @@ describe("AuditWorker", () => {
     expect(row.manifest_json).toBeTruthy();
     const manifest = JSON.parse(row.manifest_json);
     expect(manifest.pdfSha256).toBe(createHash("sha256").update(pdfBuffer).digest("hex"));
-    expect(manifest.modelId).toBe("sonnet");
+    expect(manifest.modelId).toBe("claude-opus-4-8");
+    expect(manifest.providers).toEqual([
+      { backend: "claude", model: "claude-opus-4-8", agentCount: 1, confidentialityTier: "inference-off-tee" },
+    ]);
 
     // Signature persisted and verifies against the signer's public key.
     expect(row.signature).toBeTruthy();
@@ -505,5 +509,99 @@ describe("AuditWorker", () => {
     expect(row2.status).toBe("failed");
     expect(row2.error).toMatch(/self-verification/);
     expect(worker.getCurrentJobKey()).toBeNull();
+  });
+
+  describe("multi-provider passes", () => {
+    it("runs one sequential pass per provider, scrubbing the key between passes, tagging findings by backend, and merging overlapping findings", async () => {
+      const { db, auditId } = setupDb();
+      const workDir = tmpDir("worker-workdir-");
+      const cloneRepo = vi.fn(async () => ({ dir: tmpDir("worker-clone-"), commit: "abc123" }));
+      const observedKeys: unknown[] = [];
+      let worker!: AuditWorker;
+      const runAudit = vi.fn(async (opts: any) => {
+        observedKeys.push(worker.getCurrentJobKey());
+        if (observedKeys.length === 1) {
+          return {
+            findings: [rawFinding({ title: "SQL Injection", location: "db.js:1" })],
+            agents: ["orchestrator:sonnet", "security-auditor:sonnet"],
+            costUsd: 0.1,
+            rawResult: "[]",
+          };
+        }
+        return {
+          findings: [
+            rawFinding({ title: "sql injection", location: "db.js:1", description: "seen again" }),
+            rawFinding({ id: "F2", title: "Weak random", location: "rand.js:1" }),
+          ],
+          agents: ["orchestrator:sonnet", "security-auditor:sonnet", "security-auditor:sonnet"],
+          costUsd: 0.05,
+          rawResult: "[]",
+        };
+      });
+      worker = new AuditWorker({ db, workDir, cloneRepo: cloneRepo as any, runAudit: runAudit as any, ...fakeRenderDeps() });
+
+      worker.enqueue({
+        auditId,
+        repoUrl: "https://github.com/x/y",
+        prompt: "audit it",
+        providers: [
+          { backend: "claude", apiKey: "k1", agentCount: 1 },
+          { backend: "openai", apiKey: "k2", agentCount: 2 },
+        ],
+      });
+
+      const row = await waitForStatus(db, auditId);
+      expect(row.status).toBe("complete");
+      expect(runAudit).toHaveBeenCalledTimes(2);
+      expect(runAudit.mock.calls[0][0]).toMatchObject({ agentCount: 1 });
+      expect(runAudit.mock.calls[1][0]).toMatchObject({ agentCount: 2 });
+
+      // Each pass only ever saw its own provider's key.
+      expect(observedKeys[0]).toEqual({ backend: "claude", key: "k1" });
+      expect(observedKeys[1]).toEqual({ backend: "openai", key: "k2" });
+      expect(worker.getCurrentJobKey()).toBeNull();
+
+      const findings = JSON.parse(row.findings_json);
+      expect(findings).toHaveLength(2);
+
+      const sqlFinding = findings.find((f: any) => f.location === "db.js:1");
+      expect(sqlFinding.id).toBe("F1");
+      expect(sqlFinding.discoveredBy).toBe("claude,openai");
+
+      const randFinding = findings.find((f: any) => f.location === "rand.js:1");
+      expect(randFinding.id).toBe("F2");
+      expect(randFinding.discoveredBy).toBe("openai:security-auditor");
+
+      const manifest = JSON.parse(row.manifest_json);
+      expect(manifest.providers).toEqual([
+        { backend: "claude", model: "claude-opus-4-8", agentCount: 1, confidentialityTier: "inference-off-tee" },
+        { backend: "openai", model: "gpt-5", agentCount: 2, confidentialityTier: "inference-off-tee" },
+      ]);
+      // Singular back-compat fields reflect the FIRST provider.
+      expect(manifest.model).toBe("claude");
+      expect(manifest.modelId).toBe("claude-opus-4-8");
+      expect(manifest.confidentialityTier).toBe("inference-off-tee");
+    });
+
+    it("marks secretai's manifest provider entry as confidential-inference-trusted", async () => {
+      const { db, auditId } = setupDb();
+      const workDir = tmpDir("worker-workdir-");
+      const cloneRepo = vi.fn(async () => ({ dir: tmpDir("worker-clone-"), commit: "abc123" }));
+      const runAudit = vi.fn(async () => ({ findings: [], agents: [], costUsd: 0, rawResult: "[]" }));
+      const worker = new AuditWorker({ db, workDir, cloneRepo: cloneRepo as any, runAudit: runAudit as any, ...fakeRenderDeps() });
+
+      worker.enqueue({
+        auditId,
+        repoUrl: "https://github.com/x/y",
+        prompt: "audit it",
+        providers: [{ backend: "secretai", apiKey: "sk", agentCount: 1 }],
+      });
+
+      const row = await waitForStatus(db, auditId);
+      expect(row.status).toBe("complete");
+      const manifest = JSON.parse(row.manifest_json);
+      expect(manifest.providers[0].confidentialityTier).toBe("confidential-inference-trusted");
+      expect(manifest.confidentialityTier).toBe("confidential-inference-trusted");
+    });
   });
 });
