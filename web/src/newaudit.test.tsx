@@ -105,4 +105,33 @@ describe("NewAudit page", () => {
     await waitFor(() => expect(screen.getByText(/enable at least one provider/i)).toBeTruthy());
     expect(api.createAudit).not.toHaveBeenCalled();
   });
+
+  it("submits without a pasted key when a saved key exists for the enabled provider", async () => {
+    vi.spyOn(api, "listKeys").mockResolvedValue({
+      keys: [{ backend: "claude", last4: "wxyz", updatedAt: "2026-01-01T00:00:00Z" }],
+    });
+    vi.spyOn(api, "createAudit").mockResolvedValue({ id: 9 });
+
+    renderPage();
+
+    fireEvent.change(screen.getByLabelText(/repository url/i), {
+      target: { value: "https://github.com/org/repo" },
+    });
+
+    fireEvent.click(screen.getByRole("checkbox", { name: /^claude$/i }));
+
+    await waitFor(() => expect(screen.getByText(/using saved key/i)).toBeTruthy());
+    expect(screen.queryByLabelText(/claude api key/i)).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: /start audit/i }));
+
+    await waitFor(() =>
+      expect(api.createAudit).toHaveBeenCalledWith({
+        repoUrl: "https://github.com/org/repo",
+        prompt: expect.any(String),
+        githubToken: undefined,
+        providers: [{ backend: "claude", agentCount: 1 }],
+      })
+    );
+  });
 });

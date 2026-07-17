@@ -1,7 +1,7 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
-import { useNavigate } from "react-router-dom";
-import { createAudit, type PublicUser } from "../api.js";
+import { useNavigate, Link } from "react-router-dom";
+import { createAudit, listKeys, type PublicUser } from "../api.js";
 import { AppShell } from "../ui/AppShell.js";
 import { Card } from "../ui/Card.js";
 import { Field } from "../ui/Field.js";
@@ -15,6 +15,7 @@ const NAV_LINKS = [
   { to: "/", label: "Dashboard" },
   { to: "/audits/new", label: "New audit" },
   { to: "/verify", label: "Verify a bundle" },
+  { to: "/settings", label: "Settings" },
 ];
 
 type Backend = "claude" | "openai" | "secretai";
@@ -50,9 +51,33 @@ export function NewAudit({ user, onLogout }: { user: PublicUser; onLogout: () =>
   const [isPrivate, setIsPrivate] = useState(false);
   const [githubToken, setGithubToken] = useState("");
   const [providerState, setProviderState] = useState<Record<Backend, ProviderRowState>>(initialProviderState);
+  const [savedKeys, setSavedKeys] = useState<Record<string, string>>({});
+  const [overrideOpen, setOverrideOpen] = useState<Record<Backend, boolean>>({
+    claude: false,
+    openai: false,
+    secretai: false,
+  });
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const nav = useNavigate();
+
+  useEffect(() => {
+    let cancelled = false;
+    listKeys()
+      .then(({ keys }) => {
+        if (cancelled) return;
+        const map: Record<string, string> = {};
+        for (const k of keys) map[k.backend] = k.last4;
+        setSavedKeys(map);
+      })
+      .catch(() => {
+        // No saved keys available (e.g. logged out session) — the form
+        // just falls back to requiring a pasted key for every provider.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   function updateProvider(backend: Backend, patch: Partial<ProviderRowState>) {
     setProviderState((prev) => ({ ...prev, [backend]: { ...prev[backend], ...patch } }));
@@ -69,7 +94,8 @@ export function NewAudit({ user, onLogout }: { user: PublicUser; onLogout: () =>
     }
     for (const p of enabled) {
       const state = providerState[p.backend];
-      if (!state.apiKey.trim()) {
+      const hasSavedKey = Boolean(savedKeys[p.backend]);
+      if (!hasSavedKey && !state.apiKey.trim()) {
         setError(`Enter an API key for ${p.label}.`);
         return;
       }
@@ -81,11 +107,15 @@ export function NewAudit({ user, onLogout }: { user: PublicUser; onLogout: () =>
 
     setSubmitting(true);
     try {
-      const providers = enabled.map((p) => ({
-        backend: p.backend,
-        apiKey: providerState[p.backend].apiKey,
-        agentCount: providerState[p.backend].agentCount,
-      }));
+      const providers = enabled.map((p) => {
+        const state = providerState[p.backend];
+        const trimmedKey = state.apiKey.trim();
+        return {
+          backend: p.backend,
+          ...(trimmedKey ? { apiKey: trimmedKey } : {}),
+          agentCount: state.agentCount,
+        };
+      });
       const { id } = await createAudit({
         repoUrl,
         prompt,
@@ -130,6 +160,9 @@ export function NewAudit({ user, onLogout }: { user: PublicUser; onLogout: () =>
             <div className="u-stack" style={{ gap: "0.75rem" }}>
               {PROVIDERS.map((p) => {
                 const state = providerState[p.backend];
+                const savedLast4 = savedKeys[p.backend];
+                const hasSavedKey = Boolean(savedLast4);
+                const showKeyInput = !hasSavedKey || overrideOpen[p.backend];
                 return (
                   <div
                     key={p.backend}
@@ -147,17 +180,36 @@ export function NewAudit({ user, onLogout }: { user: PublicUser; onLogout: () =>
                     </label>
                     {state.enabled && (
                       <div className="ui-provider-row__fields">
-                        <Field label={`${p.label} API key`}>
-                          {(props) => (
-                            <Input
-                              {...props}
-                              type="password"
-                              autoComplete="off"
-                              value={state.apiKey}
-                              onChange={(e) => updateProvider(p.backend, { apiKey: e.target.value })}
-                            />
-                          )}
-                        </Field>
+                        {showKeyInput ? (
+                          <Field
+                            label={`${p.label} API key`}
+                            helper={hasSavedKey ? "Leave blank to keep using the saved key." : undefined}
+                          >
+                            {(props) => (
+                              <Input
+                                {...props}
+                                type="password"
+                                autoComplete="off"
+                                value={state.apiKey}
+                                onChange={(e) => updateProvider(p.backend, { apiKey: e.target.value })}
+                              />
+                            )}
+                          </Field>
+                        ) : (
+                          <div className="ui-field">
+                            <span className="ui-field__label">{p.label} API key</span>
+                            <div className="u-row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
+                              <span className="u-text-sm u-muted">Using saved key (····{savedLast4})</span>
+                              <button
+                                type="button"
+                                className="ui-btn ui-btn--ghost ui-btn--sm"
+                                onClick={() => setOverrideOpen((prev) => ({ ...prev, [p.backend]: true }))}
+                              >
+                                Use a different key
+                              </button>
+                            </div>
+                          </div>
+                        )}
                         <Field label={`${p.label} agents`}>
                           {(props) => (
                             <div className="ui-stepper">
@@ -233,8 +285,9 @@ export function NewAudit({ user, onLogout }: { user: PublicUser; onLogout: () =>
             Start audit
           </Button>
           <p className="u-text-sm u-muted">
-            Each enabled provider runs its agents as its own independent pass. API keys are used only for this audit
-            and are never stored.
+            Each enabled provider runs its agents as its own independent pass. Pasted API keys are used only for
+            this audit and are never stored. <Link to="/settings">Save keys in Settings</Link> to skip pasting them
+            here.
           </p>
         </form>
       </Card>

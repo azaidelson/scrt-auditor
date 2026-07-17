@@ -5,11 +5,15 @@ export interface PublicUser {
 }
 
 async function post(path: string, body: unknown): Promise<Response> {
+  return request("POST", path, body);
+}
+
+async function request(method: string, path: string, body?: unknown): Promise<Response> {
   return fetch(path, {
-    method: "POST",
+    method,
     credentials: "include",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
+    headers: body === undefined ? undefined : { "content-type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
   });
 }
 
@@ -75,7 +79,7 @@ export async function verifyBundle(file: File | Blob): Promise<VerifyResult> {
 // Audit API
 // ---------------------------------------------------------------------------
 
-export type AuditStatus = "queued" | "running" | "complete" | "failed";
+export type AuditStatus = "queued" | "running" | "complete" | "failed" | "cancelled";
 
 export interface AuditSummary {
   id: number;
@@ -144,7 +148,7 @@ async function getJsonOrThrow<T>(res: Response): Promise<T> {
 
 export interface AuditProviderInput {
   backend: string;
-  apiKey: string;
+  apiKey?: string;
   agentCount: number;
 }
 
@@ -184,4 +188,46 @@ export function reportPdfUrl(id: number): string {
 
 export function bundleZipUrl(id: number): string {
   return `/api/audits/${id}/bundle.zip`;
+}
+
+export async function cancelAudit(id: number): Promise<{ status: string }> {
+  const res = await post(`/api/audits/${id}/cancel`, {});
+  return getJsonOrThrow(res);
+}
+
+export interface AuditLogEvent {
+  seq: number;
+  ts: string;
+  phase: string;
+  message: string;
+}
+
+export async function getAuditLog(id: number): Promise<{ events: AuditLogEvent[] }> {
+  const res = await fetch(`/api/audits/${id}/log`, { credentials: "include" });
+  return getJsonOrThrow(res);
+}
+
+// ---------------------------------------------------------------------------
+// Saved provider keys
+// ---------------------------------------------------------------------------
+
+export interface SavedKey {
+  backend: string;
+  last4: string;
+  updatedAt: string;
+}
+
+export async function listKeys(): Promise<{ keys: SavedKey[] }> {
+  const res = await fetch("/api/keys", { credentials: "include" });
+  return getJsonOrThrow(res);
+}
+
+export async function saveKey(backend: string, apiKey: string): Promise<{ backend: string; last4: string }> {
+  const res = await request("PUT", `/api/keys/${backend}`, { apiKey });
+  return getJsonOrThrow(res);
+}
+
+export async function deleteKey(backend: string): Promise<{ ok: true }> {
+  const res = await request("DELETE", `/api/keys/${backend}`);
+  return getJsonOrThrow(res);
 }
