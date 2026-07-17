@@ -5,7 +5,7 @@ import { AUDITOR_VERSION, type ModelBackend, type Finding } from "@auditor/share
 import type { Db } from "../db.js";
 import type { Backend } from "./shim.js";
 import { cloneRepo as defaultCloneRepo } from "./clone.js";
-import { runAudit as defaultRunAudit, type EngineProgress } from "./engine.js";
+import { runAudit as defaultRunAudit } from "./engine.js";
 import { renderReportHtml as defaultRenderReportHtml, type ReportData } from "../report/template.js";
 import { renderPdf as defaultRenderPdf } from "../report/pdf.js";
 import { buildManifest } from "../sign/manifest.js";
@@ -78,11 +78,12 @@ export interface WorkerDeps {
   signer?: Signer;
 }
 
-export type WorkerProgressEvent =
-  | EngineProgress
-  | { type: "status"; status: string }
-  | { type: "rendering" }
-  | { type: "signing" };
+export interface AuditEvent {
+  seq: number;
+  ts: string;
+  phase: string;
+  message: string;
+}
 
 /** Replaces every occurrence of any of the job's provider keys or its github token with `***`. */
 function redactSecrets(message: string, job: AuditJob): string {
@@ -131,6 +132,7 @@ export class AuditWorker {
   private readonly queue: AuditJob[] = [];
   private processing = false;
   private currentKey: { backend: Backend; key: string } | null = null;
+  private currentRun: { auditId: number; controller: AbortController; cancelRequested: boolean } | null = null;
   private readonly emitter = new EventEmitter();
 
   constructor(deps: WorkerDeps) {
@@ -151,7 +153,7 @@ export class AuditWorker {
     return this.currentKey;
   }
 
-  onProgress(auditId: number, listener: (ev: WorkerProgressEvent) => void): () => void {
+  onProgress(auditId: number, listener: (ev: AuditEvent) => void): () => void {
     const eventName = AuditWorker.eventName(auditId);
     this.emitter.on(eventName, listener);
     return () => this.emitter.off(eventName, listener);
@@ -161,7 +163,7 @@ export class AuditWorker {
     return `progress:${auditId}`;
   }
 
-  private emit(auditId: number, ev: WorkerProgressEvent): void {
+  private emit(auditId: number, ev: AuditEvent): void {
     try {
       this.emitter.emit(AuditWorker.eventName(auditId), ev);
     } catch {
@@ -170,11 +172,50 @@ export class AuditWorker {
     }
   }
 
+  /** Durably persists an audit lifecycle event, then broadcasts it to any live subscribers.
+   * Safe without extra locking: better-sqlite3 is synchronous and Node is single-threaded,
+   * so no other logEvent call can interleave between the SELECT and INSERT. */
+  private logEvent(auditId: number, phase: string, message: string): void {
+    const row = this.db
+      .prepare("SELECT COALESCE(MAX(seq),0) as maxSeq FROM audit_events WHERE audit_id=?")
+      .get(auditId) as { maxSeq: number };
+    const seq = row.maxSeq + 1;
+    const ts = new Date().toISOString();
+    this.db
+      .prepare("INSERT INTO audit_events (audit_id, seq, ts, phase, message) VALUES (?,?,?,?,?)")
+      .run(auditId, seq, ts, phase, message);
+    this.emit(auditId, { seq, ts, phase, message });
+  }
+
   enqueue(job: AuditJob): void {
+    this.logEvent(job.auditId, "queued", "Queued");
     this.queue.push(job);
     if (!this.processing) {
       void this.processNext();
     }
+  }
+
+  /** Attempts to cancel an audit. Returns "cancelled" if the audit was either
+   * currently running (its abort signal is fired; the DB row flips to
+   * cancelled asynchronously once the aborted run unwinds) or still queued
+   * (removed from the queue and finalized synchronously). Returns
+   * "not-cancellable" for anything else (already terminal, or unknown id). */
+  cancel(auditId: number): "cancelled" | "not-cancellable" {
+    if (this.currentRun && this.currentRun.auditId === auditId) {
+      this.currentRun.cancelRequested = true;
+      this.currentRun.controller.abort();
+      return "cancelled";
+    }
+    const idx = this.queue.findIndex((job) => job.auditId === auditId);
+    if (idx !== -1) {
+      this.queue.splice(idx, 1);
+      this.db
+        .prepare("UPDATE audits SET status='cancelled', error='cancelled by user', finished_at=? WHERE id=?")
+        .run(new Date().toISOString(), auditId);
+      this.logEvent(auditId, "cancelled", "Cancelled by user");
+      return "cancelled";
+    }
+    return "not-cancellable";
   }
 
   private async processNext(): Promise<void> {
@@ -196,11 +237,15 @@ export class AuditWorker {
   private async runJob(job: AuditJob): Promise<void> {
     const now = () => new Date().toISOString();
     let clonedDir: string | undefined;
-    let finalStatus: "complete" | "failed" = "complete";
+    let finalStatus: "complete" | "failed" | "cancelled" = "complete";
 
     try {
       this.db.prepare("UPDATE audits SET status='running' WHERE id=?").run(job.auditId);
-      this.emit(job.auditId, { type: "status", status: "running" });
+
+      const controller = new AbortController();
+      this.currentRun = { auditId: job.auditId, controller, cancelRequested: false };
+
+      this.logEvent(job.auditId, "cloning", `Cloning ${job.repoUrl}`);
 
       const cloned = await this.cloneRepo({
         repoUrl: job.repoUrl,
@@ -209,6 +254,7 @@ export class AuditWorker {
       });
       clonedDir = cloned.dir;
       this.db.prepare("UPDATE audits SET commit_hash=? WHERE id=?").run(cloned.commit, job.auditId);
+      this.logEvent(job.auditId, "cloned", `Cloned at ${cloned.commit}`);
 
       // Run one sequential pass per provider - the worker (and the shim it
       // feeds via getCurrentJobKey) only ever has ONE active key at a time,
@@ -217,26 +263,44 @@ export class AuditWorker {
       const passAgents: { role: string; area?: string; modelId: string }[] = [];
       for (const provider of job.providers) {
         this.currentKey = { backend: provider.backend, key: provider.apiKey };
+        this.logEvent(
+          job.auditId,
+          "provider-start",
+          `Provider ${provider.backend}: running ${provider.agentCount} agent(s)`
+        );
         try {
           const result = await this.runAudit({
             repoDir: cloned.dir,
             prompt: job.prompt,
             agentCount: provider.agentCount,
-            onProgress: (ev) => this.emit(job.auditId, ev),
+            signal: controller.signal,
+            onProgress: (ev) => {
+              const message =
+                ev.type === "subagent-started"
+                  ? "Subagent started"
+                  : ev.type === "subagent-finished"
+                    ? "Subagent finished"
+                    : ev.type === "reconciling"
+                      ? "Reconciling subagent output"
+                      : "Pass complete"; // ev.type === "done"
+              this.logEvent(job.auditId, "agent", message);
+            },
           });
           for (const finding of result.findings) {
             passFindings.push({ ...finding, discoveredBy: `${provider.backend}:security-auditor` });
           }
           passAgents.push(...mapAgents(result.agents, MODEL_LABELS[provider.backend]));
+          this.logEvent(job.auditId, "provider-done", `Provider ${provider.backend}: ${result.findings.length} findings`);
         } finally {
           // Scrub the in-memory key the instant this pass is done, whatever the outcome.
           this.currentKey = null;
         }
       }
 
+      this.logEvent(job.auditId, "reconciling", "Merging findings");
       const mergedFindings = mergeFindings(passFindings);
 
-      this.emit(job.auditId, { type: "rendering" });
+      this.logEvent(job.auditId, "rendering", "Rendering PDF");
 
       const auditRow = this.db
         .prepare("SELECT created_at FROM audits WHERE id=?")
@@ -275,7 +339,7 @@ export class AuditWorker {
 
       this.db.prepare("UPDATE audits SET pdf_path=? WHERE id=?").run(pdfPath, job.auditId);
 
-      this.emit(job.auditId, { type: "signing" });
+      this.logEvent(job.auditId, "signing", "Signing report in TEE");
 
       const providers = job.providers.map((p) => ({
         backend: p.backend,
@@ -323,22 +387,34 @@ export class AuditWorker {
           "UPDATE audits SET findings_json=?, model_id=?, status='complete', finished_at=? WHERE id=?"
         )
         .run(JSON.stringify(mergedFindings), modelId, now(), job.auditId);
+      this.logEvent(job.auditId, "complete", "Audit complete");
     } catch (err) {
-      finalStatus = "failed";
+      const cancelled = this.currentRun?.auditId === job.auditId && this.currentRun.cancelRequested;
       try {
-        const rawMessage = err instanceof Error ? err.message : String(err);
-        const message = redactSecrets(rawMessage, job);
-        this.db
-          .prepare("UPDATE audits SET status='failed', error=?, finished_at=? WHERE id=?")
-          .run(message, now(), job.auditId);
+        if (cancelled) {
+          finalStatus = "cancelled";
+          this.db
+            .prepare("UPDATE audits SET status='cancelled', error='cancelled by user', finished_at=? WHERE id=?")
+            .run(now(), job.auditId);
+          this.logEvent(job.auditId, "cancelled", "Cancelled by user");
+        } else {
+          finalStatus = "failed";
+          const rawMessage = err instanceof Error ? err.message : String(err);
+          const message = redactSecrets(rawMessage, job);
+          this.db
+            .prepare("UPDATE audits SET status='failed', error=?, finished_at=? WHERE id=?")
+            .run(message, now(), job.auditId);
+          this.logEvent(job.auditId, "failed", message);
+        }
       } catch {
-        // Best-effort: even if persisting the failure itself throws (e.g. a
+        // Best-effort: even if persisting the outcome throws (e.g. a
         // transient SQLITE_BUSY), runJob must still reach its finally block
         // instead of rejecting and wedging the queue.
       }
     } finally {
-      // Scrub the in-memory secret the instant the job is done, whatever the outcome.
+      // Scrub the in-memory secret and the abort controller the instant the job is done, whatever the outcome.
       this.currentKey = null;
+      this.currentRun = null;
       if (clonedDir) {
         try {
           rmSync(clonedDir, { recursive: true, force: true });
@@ -346,7 +422,6 @@ export class AuditWorker {
           /* best-effort wipe of the clone */
         }
       }
-      this.emit(job.auditId, { type: "status", status: finalStatus });
     }
   }
 }

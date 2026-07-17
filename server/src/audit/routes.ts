@@ -3,7 +3,7 @@ import { existsSync, createReadStream } from "node:fs";
 import { auditRequestSchema } from "@auditor/shared";
 import type { Db } from "../db.js";
 import { makeRequireAuth, type AuthDeps } from "../auth/routes.js";
-import type { AuditWorker, WorkerProgressEvent } from "./worker.js";
+import type { AuditWorker, AuditEvent } from "./worker.js";
 
 export interface AuditRoutesDeps extends AuthDeps {
   worker: AuditWorker;
@@ -148,9 +148,9 @@ export function registerAuditRoutes(app: FastifyInstance, deps: AuditRoutesDeps)
     // state in the gap between the ownership read above and here, the
     // terminal status event still arrives through this listener instead of
     // the stream (and this handler) hanging open forever.
-    const unsub = worker.onProgress(id, (ev: WorkerProgressEvent) => {
+    const unsub = worker.onProgress(id, (ev: AuditEvent) => {
       send(ev);
-      if (ev.type === "status" && (ev.status === "complete" || ev.status === "failed")) {
+      if (ev.phase === "complete" || ev.phase === "failed" || ev.phase === "cancelled") {
         close();
       }
     });
