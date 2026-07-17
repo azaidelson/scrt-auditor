@@ -42,13 +42,14 @@ describe("buildShim forwarding", () => {
         "x-api-key": "SHOULD_BE_DROPPED",
         "content-type": "application/json",
       },
-      payload: { model: "x", messages: [] },
+      payload: { model: "claude-sonnet-4-5", messages: [], thinking: { type: "enabled" } },
     });
     expect(res.statusCode).toBe(200);
     expect(seen!.headers.authorization).toBe("Bearer USERKEY");
     expect(seen!.headers["x-api-key"]).toBeUndefined();
-    // Non-claude backends are unaffected: body passes through untouched.
-    expect(seen!.body).toEqual({ model: "x", messages: [] });
+    // Non-claude backend: model rewritten to the LiteLLM alias, key injected as body
+    // api_key, and the Anthropic `thinking` param stripped (unsupported by openai/secretai).
+    expect(seen!.body).toEqual({ model: "openai", messages: [], api_key: "USERKEY" });
     await shim.close();
   });
 
