@@ -34,6 +34,7 @@ export function buildApp(opts: BuildAppOpts): FastifyInstance {
     registerAuditRoutes(app, {
       db: opts.db,
       worker: opts.worker,
+      kek,
       jwtSecret: opts.jwtSecret,
       isProd: opts.isProd,
     });
