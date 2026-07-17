@@ -587,6 +587,12 @@ button {
   border-color: rgba(239, 68, 68, 0.35);
 }
 
+.ui-badge--cancelled {
+  background: rgba(148, 163, 184, 0.16);
+  color: var(--fg-muted);
+  border-color: var(--border);
+}
+
 .ui-badge--critical {
   background: rgba(239, 68, 68, 0.16);
   color: var(--danger);
@@ -851,16 +857,29 @@ button {
 }
 
 .ui-log__line {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.5rem;
   white-space: pre-wrap;
   word-break: break-word;
 }
 
 .ui-log__line + .ui-log__line {
-  margin-top: 0.15rem;
+  margin-top: 0.3rem;
 }
 
 .ui-log__time {
   color: var(--fg-muted);
+  flex: none;
+}
+
+.ui-log__phase {
+  flex: none;
+}
+
+.ui-log__message {
+  min-width: 0;
 }
 
 .ui-status-dot {

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { register, login, me, verifyBundle, createAudit, listAudits } from "./api.js";
+import { register, login, me, verifyBundle, createAudit, listAudits, cancelAudit, listKeys } from "./api.js";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -78,6 +78,39 @@ describe("api client", () => {
     ]);
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toBe("/api/audits");
+    expect((init as RequestInit).credentials).toBe("include");
+  });
+
+  it("cancelAudit posts to /api/audits/:id/cancel and returns the status", async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response(JSON.stringify({ status: "cancelled" }), { status: 200 }));
+    const result = await cancelAudit(5);
+    expect(result).toEqual({ status: "cancelled" });
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("/api/audits/5/cancel");
+    expect((init as RequestInit).method).toBe("POST");
+    expect((init as RequestInit).credentials).toBe("include");
+  });
+
+  it("cancelAudit throws with the server error on 409", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ error: "audit already finished" }), { status: 409 })
+    );
+    await expect(cancelAudit(5)).rejects.toThrow(/already finished/i);
+  });
+
+  it("listKeys GETs /api/keys and returns the saved keys", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify({ keys: [{ backend: "claude", last4: "abcd", updatedAt: "2026-01-01T00:00:00Z" }] }),
+        { status: 200 }
+      )
+    );
+    const result = await listKeys();
+    expect(result).toEqual({ keys: [{ backend: "claude", last4: "abcd", updatedAt: "2026-01-01T00:00:00Z" }] });
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("/api/keys");
     expect((init as RequestInit).credentials).toBe("include");
   });
 });

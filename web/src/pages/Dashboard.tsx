@@ -11,6 +11,7 @@ const NAV_LINKS = [
   { to: "/", label: "Dashboard" },
   { to: "/audits/new", label: "New audit" },
   { to: "/verify", label: "Verify a bundle" },
+  { to: "/settings", label: "Settings" },
 ];
 
 function formatDate(iso?: string): string {

@@ -5,6 +5,7 @@ export type BadgeStatus =
   | "running"
   | "complete"
   | "failed"
+  | "cancelled"
   | "critical"
   | "high"
   | "medium"

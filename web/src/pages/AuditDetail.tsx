@@ -3,10 +3,13 @@ import { useParams, Link } from "react-router-dom";
 import {
   getAudit,
   getFindings,
+  getAuditLog,
+  cancelAudit,
   auditEventsUrl,
   reportPdfUrl,
   bundleZipUrl,
   type AuditDetail as AuditDetailData,
+  type AuditLogEvent,
   type Finding,
   type PublicUser,
 } from "../api.js";
@@ -20,6 +23,7 @@ const NAV_LINKS = [
   { to: "/", label: "Dashboard" },
   { to: "/audits/new", label: "New audit" },
   { to: "/verify", label: "Verify a bundle" },
+  { to: "/settings", label: "Settings" },
 ];
 
 const SEVERITY_ORDER = ["critical", "high", "medium", "low", "info"] as const;
@@ -32,37 +36,27 @@ const SEVERITY_BORDER_COLOR: Record<string, string> = {
   info: "var(--fg-muted)",
 };
 
-interface ProgressEvent {
-  type: string;
-  detail?: string;
-  status?: string;
+const TERMINAL_PHASES = new Set(["complete", "failed", "cancelled"]);
+
+/** Maps a log event's phase to a Badge color group, per the design:
+ * clone=info, provider/agent=accent, rendering/signing=warn, complete=accent/green,
+ * failed/cancelled=danger. Reuses the existing Badge status palette. */
+function phaseBadgeStatus(phase: string): BadgeStatus {
+  if (phase === "complete") return "complete";
+  if (phase === "failed" || phase === "cancelled") return "failed";
+  if (phase === "clone") return "running";
+  if (phase.startsWith("provider") || phase.startsWith("agent")) return "complete";
+  if (phase.startsWith("rendering") || phase.startsWith("signing")) return "high";
+  return "queued";
 }
 
-interface LogLine {
-  id: number;
-  time: string;
-  text: string;
-}
-
-function describeEvent(ev: ProgressEvent): string {
-  switch (ev.type) {
-    case "subagent-started":
-      return ev.detail ? `Sub-agent started (${ev.detail})` : "Sub-agent started";
-    case "subagent-finished":
-      return "Sub-agent finished";
-    case "reconciling":
-      return "Reconciling findings…";
-    case "done":
-      return "Audit engine finished";
-    case "rendering":
-      return "Rendering report…";
-    case "signing":
-      return "Signing bundle…";
-    case "status":
-      return `Status: ${ev.status}`;
-    default:
-      return ev.type;
-  }
+/** Extracts HH:MM:SS from an ISO timestamp without going through locale-dependent
+ * Date formatting (keeps rendering deterministic across environments/tests). */
+function formatLogTime(ts: string): string {
+  const match = /T(\d\d:\d\d:\d\d)/.exec(ts);
+  if (match) return match[1];
+  const d = new Date(ts);
+  return Number.isNaN(d.getTime()) ? ts : d.toLocaleTimeString();
 }
 
 function formatDate(iso?: string): string {
@@ -71,15 +65,22 @@ function formatDate(iso?: string): string {
   return Number.isNaN(d.getTime()) ? "—" : d.toLocaleString();
 }
 
+function sortBySeq(events: AuditLogEvent[]): AuditLogEvent[] {
+  return [...events].sort((a, b) => a.seq - b.seq);
+}
+
 export function AuditDetail({ user, onLogout }: { user: PublicUser; onLogout: () => void }) {
   const params = useParams<{ id: string }>();
   const auditId = Number(params.id);
 
   const [audit, setAudit] = useState<AuditDetailData | null>(null);
   const [findings, setFindings] = useState<Finding[] | null>(null);
-  const [log, setLog] = useState<LogLine[]>([]);
+  const [log, setLog] = useState<AuditLogEvent[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const logIdRef = useRef(0);
+  const [cancelling, setCancelling] = useState(false);
+  const [cancelNotice, setCancelNotice] = useState<string | null>(null);
+  const seenSeqsRef = useRef<Set<number>>(new Set());
+  const esRef = useRef<EventSource | null>(null);
   const logRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -88,73 +89,114 @@ export function AuditDetail({ user, onLogout }: { user: PublicUser; onLogout: ()
   }, [log]);
 
   useEffect(() => {
-    let cancelled = false;
+    let cancelledEffect = false;
     setAudit(null);
     setFindings(null);
     setLog([]);
     setLoadError(null);
+    setCancelNotice(null);
+    seenSeqsRef.current = new Set();
+    esRef.current = null;
 
     if (!Number.isFinite(auditId)) {
       setLoadError("Invalid audit id");
       return;
     }
 
-    function appendLog(text: string) {
-      if (cancelled) return;
-      logIdRef.current += 1;
-      setLog((prev) => [...prev, { id: logIdRef.current, time: new Date().toLocaleTimeString(), text }]);
+    function markSeen(events: AuditLogEvent[]) {
+      for (const e of events) seenSeqsRef.current.add(e.seq);
+    }
+
+    async function loadLog(): Promise<void> {
+      try {
+        const { events } = await getAuditLog(auditId);
+        if (cancelledEffect) return;
+        const sorted = sortBySeq(events);
+        markSeen(sorted);
+        setLog(sorted);
+      } catch {
+        // The persisted log is a nice-to-have on load; the SSE stream (or a
+        // later reload) can still populate it, so don't surface this as a
+        // page-level error.
+      }
     }
 
     async function refresh(): Promise<AuditDetailData | undefined> {
       const detail = await getAudit(auditId);
-      if (cancelled) return undefined;
+      if (cancelledEffect) return undefined;
       setAudit(detail);
       if (detail.status === "complete") {
         const f = await getFindings(auditId);
-        if (!cancelled) setFindings(f.findings);
+        if (!cancelledEffect) setFindings(f.findings);
       }
       return detail;
     }
 
-    let es: EventSource | null = null;
+    function appendEvent(ev: AuditLogEvent) {
+      if (cancelledEffect) return;
+      if (typeof ev.seq !== "number" || seenSeqsRef.current.has(ev.seq)) return;
+      seenSeqsRef.current.add(ev.seq);
+      setLog((prev) => sortBySeq([...prev, ev]));
+    }
 
-    refresh()
-      .then((detail) => {
-        if (cancelled || !detail) return;
+    Promise.all([loadLog(), refresh()])
+      .then(([, detail]) => {
+        if (cancelledEffect || !detail) return;
         if (detail.status !== "queued" && detail.status !== "running") return;
 
-        es = new EventSource(auditEventsUrl(auditId));
+        const es = new EventSource(auditEventsUrl(auditId));
+        esRef.current = es;
         es.onmessage = (event) => {
-          let ev: ProgressEvent;
+          let ev: AuditLogEvent;
           try {
             ev = JSON.parse(event.data);
           } catch {
             return;
           }
-          appendLog(describeEvent(ev));
-          if (ev.type === "status" && (ev.status === "complete" || ev.status === "failed")) {
-            es?.close();
+          appendEvent(ev);
+          if (TERMINAL_PHASES.has(ev.phase)) {
+            es.close();
+            if (esRef.current === es) esRef.current = null;
             refresh().catch((err) => {
-              if (!cancelled) setLoadError((err as Error).message);
+              if (!cancelledEffect) setLoadError((err as Error).message);
             });
           }
         };
       })
       .catch((err) => {
-        if (!cancelled) setLoadError((err as Error).message);
+        if (!cancelledEffect) setLoadError((err as Error).message);
       });
 
     return () => {
-      cancelled = true;
-      es?.close();
+      cancelledEffect = true;
+      esRef.current?.close();
+      esRef.current = null;
     };
   }, [auditId]);
+
+  async function handleCancel() {
+    if (!window.confirm("Cancel this audit? This cannot be undone.")) return;
+    setCancelling(true);
+    setCancelNotice(null);
+    try {
+      await cancelAudit(auditId);
+      esRef.current?.close();
+      esRef.current = null;
+      setAudit((prev) => (prev ? { ...prev, status: "cancelled" } : prev));
+    } catch (err) {
+      setCancelNotice((err as Error).message);
+    } finally {
+      setCancelling(false);
+    }
+  }
 
   const severityCounts = findings
     ? SEVERITY_ORDER.map((sev) => ({ severity: sev, count: findings.filter((f) => f.severity === sev).length })).filter(
         (s) => s.count > 0
       )
     : [];
+
+  const canCancel = audit && (audit.status === "queued" || audit.status === "running");
 
   return (
     <AppShell user={user} onLogout={onLogout} navLinks={NAV_LINKS}>
@@ -191,8 +233,20 @@ export function AuditDetail({ user, onLogout }: { user: PublicUser; onLogout: ()
                   {audit.finishedAt && <> · Finished {formatDate(audit.finishedAt)}</>}
                 </div>
               </div>
-              <Badge status={audit.status} />
+              <div className="u-row" style={{ gap: "0.75rem" }}>
+                <Badge status={audit.status} />
+                {canCancel && (
+                  <Button variant="danger" size="sm" loading={cancelling} onClick={handleCancel}>
+                    Cancel audit
+                  </Button>
+                )}
+              </div>
             </div>
+            {cancelNotice && (
+              <p className="ui-field__error" style={{ marginTop: "0.75rem" }}>
+                {cancelNotice}
+              </p>
+            )}
           </Card>
 
           {(audit.status === "queued" || audit.status === "running") && (
@@ -206,9 +260,13 @@ export function AuditDetail({ user, onLogout }: { user: PublicUser; onLogout: ()
                 {log.length === 0 ? (
                   <div className="u-muted">Waiting for progress…</div>
                 ) : (
-                  log.map((line) => (
-                    <div key={line.id} className="ui-log__line">
-                      <span className="ui-log__time">[{line.time}]</span> {line.text}
+                  log.map((ev) => (
+                    <div key={ev.seq} className="ui-log__line">
+                      <span className="ui-log__time">{formatLogTime(ev.ts)}</span>
+                      <Badge status={phaseBadgeStatus(ev.phase)} className="ui-log__phase">
+                        {ev.phase}
+                      </Badge>
+                      <span className="ui-log__message">{ev.message}</span>
                     </div>
                   ))
                 )}
@@ -220,6 +278,30 @@ export function AuditDetail({ user, onLogout }: { user: PublicUser; onLogout: ()
             <Card className="enter" style={{ borderColor: "var(--danger)" }}>
               <h3 style={{ color: "var(--danger)" }}>Audit failed</h3>
               <p>{audit.error ?? "An unknown error occurred."}</p>
+            </Card>
+          )}
+
+          {audit.status === "cancelled" && (
+            <Card className="enter" style={{ borderColor: "var(--border-strong)" }}>
+              <h3 style={{ color: "var(--fg)" }}>Audit cancelled</h3>
+              <p className="u-muted">This audit was cancelled before it finished.</p>
+            </Card>
+          )}
+
+          {audit.status === "cancelled" && log.length > 0 && (
+            <Card className="enter">
+              <h3>Activity log</h3>
+              <div className="ui-log" ref={logRef}>
+                {log.map((ev) => (
+                  <div key={ev.seq} className="ui-log__line">
+                    <span className="ui-log__time">{formatLogTime(ev.ts)}</span>
+                    <Badge status={phaseBadgeStatus(ev.phase)} className="ui-log__phase">
+                      {ev.phase}
+                    </Badge>
+                    <span className="ui-log__message">{ev.message}</span>
+                  </div>
+                ))}
+              </div>
             </Card>
           )}
 
