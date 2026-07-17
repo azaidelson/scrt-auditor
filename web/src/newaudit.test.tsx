@@ -25,7 +25,7 @@ function renderPage() {
 }
 
 describe("NewAudit page", () => {
-  it("submits the form and navigates to the created audit", async () => {
+  it("submits the form with a single enabled provider and navigates to the created audit", async () => {
     vi.spyOn(api, "createAudit").mockResolvedValue({ id: 42 });
 
     renderPage();
@@ -33,18 +33,19 @@ describe("NewAudit page", () => {
     fireEvent.change(screen.getByLabelText(/repository url/i), {
       target: { value: "https://github.com/org/repo" },
     });
-    fireEvent.change(screen.getByLabelText(/api key/i), { target: { value: "sk-test-123" } });
-    fireEvent.change(screen.getByLabelText(/^prompt$/i), { target: { value: "Custom prompt" } });
+
+    fireEvent.click(screen.getByRole("checkbox", { name: /^claude$/i }));
+    fireEvent.change(screen.getByLabelText(/claude api key/i), { target: { value: "sk-test-123" } });
+    fireEvent.click(screen.getByRole("button", { name: /increase claude agents/i }));
 
     fireEvent.click(screen.getByRole("button", { name: /start audit/i }));
 
     await waitFor(() =>
       expect(api.createAudit).toHaveBeenCalledWith({
         repoUrl: "https://github.com/org/repo",
-        model: "claude",
-        apiKey: "sk-test-123",
-        prompt: "Custom prompt",
+        prompt: expect.any(String),
         githubToken: undefined,
+        providers: [{ backend: "claude", apiKey: "sk-test-123", agentCount: 2 }],
       })
     );
 
@@ -59,7 +60,9 @@ describe("NewAudit page", () => {
     fireEvent.change(screen.getByLabelText(/repository url/i), {
       target: { value: "https://github.com/org/private-repo" },
     });
-    fireEvent.change(screen.getByLabelText(/api key/i), { target: { value: "sk-test-123" } });
+
+    fireEvent.click(screen.getByRole("checkbox", { name: /^claude$/i }));
+    fireEvent.change(screen.getByLabelText(/claude api key/i), { target: { value: "sk-test-123" } });
 
     fireEvent.click(screen.getByRole("button", { name: /private repo\?/i }));
     fireEvent.change(screen.getByLabelText(/github token/i), { target: { value: "ghp_abc" } });
@@ -67,27 +70,39 @@ describe("NewAudit page", () => {
     fireEvent.click(screen.getByRole("button", { name: /start audit/i }));
 
     await waitFor(() =>
-      expect(api.createAudit).toHaveBeenCalledWith(
-        expect.objectContaining({ githubToken: "ghp_abc" })
-      )
+      expect(api.createAudit).toHaveBeenCalledWith(expect.objectContaining({ githubToken: "ghp_abc" }))
     );
   });
 
   it("shows an inline error message when createAudit rejects", async () => {
-    vi.spyOn(api, "createAudit").mockRejectedValue(
-      new Error("Only the 'claude' backend is supported in this version; OpenAI and SecretAI are coming soon.")
-    );
+    vi.spyOn(api, "createAudit").mockRejectedValue(new Error("providers.0.apiKey: invalid"));
 
     renderPage();
 
     fireEvent.change(screen.getByLabelText(/repository url/i), {
       target: { value: "https://github.com/org/repo" },
     });
-    fireEvent.change(screen.getByLabelText(/api key/i), { target: { value: "sk-test-123" } });
+    fireEvent.click(screen.getByRole("checkbox", { name: /^claude$/i }));
+    fireEvent.change(screen.getByLabelText(/claude api key/i), { target: { value: "sk-test-123" } });
 
     fireEvent.click(screen.getByRole("button", { name: /start audit/i }));
 
-    await waitFor(() => expect(screen.getByText(/only the 'claude' backend is supported/i)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/providers\.0\.apiKey/i)).toBeTruthy());
     expect(screen.queryByText("Audit detail page")).toBeNull();
+  });
+
+  it("shows an inline error and does not submit when no provider is enabled", async () => {
+    vi.spyOn(api, "createAudit").mockResolvedValue({ id: 1 });
+
+    renderPage();
+
+    fireEvent.change(screen.getByLabelText(/repository url/i), {
+      target: { value: "https://github.com/org/repo" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /start audit/i }));
+
+    await waitFor(() => expect(screen.getByText(/enable at least one provider/i)).toBeTruthy());
+    expect(api.createAudit).not.toHaveBeenCalled();
   });
 });

@@ -142,12 +142,17 @@ async function getJsonOrThrow<T>(res: Response): Promise<T> {
   return (await res.json()) as T;
 }
 
+export interface AuditProviderInput {
+  backend: string;
+  apiKey: string;
+  agentCount: number;
+}
+
 export async function createAudit(input: {
   repoUrl: string;
-  model: string;
-  apiKey: string;
   prompt: string;
   githubToken?: string;
+  providers: AuditProviderInput[];
 }): Promise<{ id: number }> {
   return getJsonOrThrow(await post("/api/audits", input));
 }
