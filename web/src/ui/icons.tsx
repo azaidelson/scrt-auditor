@@ -77,3 +77,52 @@ export function UploadIcon(props: IconProps) {
     </svg>
   );
 }
+
+export function LockIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <rect x="4.5" y="10.5" width="15" height="10" rx="2" />
+      <path d="M8 10.5V7a4 4 0 0 1 8 0v3.5" />
+      <path d="M12 14.5v2.5" />
+    </svg>
+  );
+}
+
+export function StampIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <path d="M12 3a3 3 0 0 0-3 3c0 1.3.8 2.3 1.3 3.3.5 1 .2 2.2-.8 2.7L6 14h12l-3.5-2c-1-.5-1.3-1.7-.8-2.7.5-1 1.3-2 1.3-3.3a3 3 0 0 0-3-3Z" />
+      <path d="M5 21h14" />
+      <path d="M6 17.5h12" />
+    </svg>
+  );
+}
+
+export function FileCheckIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
+      <path d="M14 3v5h5" />
+      <path d="m9 14.5 2 2 3.5-3.5" />
+    </svg>
+  );
+}
+
+export function LayersIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <path d="m12 3 8 4.5-8 4.5-8-4.5Z" />
+      <path d="m4 12 8 4.5 8-4.5" />
+      <path d="m4 16.5 8 4.5 8-4.5" />
+    </svg>
+  );
+}
+
+export function ArrowRightIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <path d="M4 12h15" />
+      <path d="m13 6 6 6-6 6" />
+    </svg>
+  );
+}

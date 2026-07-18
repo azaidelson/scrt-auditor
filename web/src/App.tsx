@@ -4,6 +4,7 @@ import { me, type PublicUser } from "./api.js";
 import { Login } from "./pages/Login.js";
 import { Register } from "./pages/Register.js";
 import { Dashboard } from "./pages/Dashboard.js";
+import { Home } from "./pages/Home.js";
 import { NewAudit } from "./pages/NewAudit.js";
 import { AuditDetail } from "./pages/AuditDetail.js";
 import { Verify } from "./pages/Verify.js";
@@ -34,7 +35,7 @@ export function App() {
       <Route path="/verify" element={<Verify />} />
       <Route
         path="/"
-        element={user ? <Dashboard user={user} onLogout={() => setUser(null)} /> : <Navigate to="/login" />}
+        element={user ? <Dashboard user={user} onLogout={() => setUser(null)} /> : <Home />}
       />
       <Route
         path="/audits/new"
