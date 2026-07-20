@@ -138,7 +138,12 @@ export function registerGithubRoutes(app: FastifyInstance, deps: GithubRoutesDep
       });
       if (!res.ok) return reply.redirect(settingsRedirect("error"));
       headerScopes = splitScopes(res.headers.get("x-oauth-scopes"));
-      const user = (await res.json()) as { login: string; id: number };
+      const user = (await res.json()) as { login?: unknown; id?: unknown };
+      // Validate the shape before persisting: a malformed 200 body would otherwise
+      // bind undefined to NOT NULL columns and throw a 500 instead of redirecting.
+      if (typeof user.login !== "string" || !user.login || typeof user.id !== "number") {
+        return reply.redirect(settingsRedirect("error"));
+      }
       login = user.login;
       githubUserId = user.id;
     } catch {

@@ -254,6 +254,23 @@ describe("github callback", () => {
     const row = db.prepare("SELECT scope FROM github_connections").get() as { scope: string };
     expect(row.scope).toContain("repo");
   });
+
+  it("redirects to error (does not 500 or store) when the user response body is malformed", async () => {
+    const { app, db } = makeApp();
+    const cookie = await registerUser(app, "a@example.com");
+    const state = await beginConnect(app, cookie);
+    // 200 OK but no login/id — must degrade to a graceful redirect, not a
+    // NOT NULL insert crash.
+    onUser = () => ({ code: 200, headers: { "x-oauth-scopes": "repo" }, payload: {} });
+    const cb = await app.inject({
+      method: "GET",
+      url: `/api/github/callback?code=goodcode&state=${state}`,
+    });
+    expect(cb.statusCode).toBe(302);
+    expect(cb.headers.location).toBe("/settings?github=error");
+    const count = db.prepare("SELECT COUNT(*) AS c FROM github_connections").get() as { c: number };
+    expect(count.c).toBe(0);
+  });
 });
 
 describe("github status", () => {
