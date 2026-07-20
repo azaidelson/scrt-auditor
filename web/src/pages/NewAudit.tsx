@@ -1,13 +1,23 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import { useNavigate, Link } from "react-router-dom";
-import { createAudit, listKeys, type PublicUser } from "../api.js";
+import {
+  createAudit,
+  listKeys,
+  githubStatus,
+  githubRepos,
+  ApiError,
+  type PublicUser,
+  type GithubRepo,
+} from "../api.js";
 import { AppShell } from "../ui/AppShell.js";
 import { Card } from "../ui/Card.js";
 import { Field } from "../ui/Field.js";
 import { Input } from "../ui/Input.js";
 import { Textarea } from "../ui/Textarea.js";
 import { Button } from "../ui/Button.js";
+import { Badge } from "../ui/Badge.js";
+import { SearchIcon } from "../ui/icons.js";
 
 const DEFAULT_PROMPT = "Audit this repository for security vulnerabilities and code-quality issues.";
 
@@ -59,6 +69,12 @@ export function NewAudit({ user, onLogout }: { user: PublicUser; onLogout: () =>
   });
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [githubConnected, setGithubConnected] = useState(false);
+  const [repos, setRepos] = useState<GithubRepo[] | null>(null);
+  const [reposTruncated, setReposTruncated] = useState(false);
+  const [repoSearch, setRepoSearch] = useState("");
+  const [selectedRepo, setSelectedRepo] = useState<GithubRepo | null>(null);
+  const [githubNotice, setGithubNotice] = useState<"reauth" | "unavailable" | null>(null);
   const nav = useNavigate();
 
   useEffect(() => {
@@ -78,6 +94,47 @@ export function NewAudit({ user, onLogout }: { user: PublicUser; onLogout: () =>
       cancelled = true;
     };
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    githubStatus()
+      .then((status) => {
+        if (cancelled || !status.connected) return undefined;
+        setGithubConnected(true);
+        return githubRepos()
+          .then((res) => {
+            if (cancelled) return;
+            setRepos(res.repos);
+            setReposTruncated(res.truncated);
+          })
+          .catch((err) => {
+            if (cancelled) return;
+            const code = err instanceof ApiError ? err.code : undefined;
+            if (code === "github_reauth_required") setGithubNotice("reauth");
+            else if (code === "github_unavailable") setGithubNotice("unavailable");
+            // Any other error (e.g. github_not_connected): fall back silently
+            // to the manual paste-a-URL path.
+          });
+      })
+      .catch(() => {
+        // Status check failed — the manual paste-a-URL path is unaffected.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const filteredRepos = useMemo(() => {
+    if (!repos) return [];
+    const q = repoSearch.trim().toLowerCase();
+    if (!q) return repos;
+    return repos.filter((r) => r.fullName.toLowerCase().includes(q));
+  }, [repos, repoSearch]);
+
+  function selectRepo(repo: GithubRepo) {
+    setSelectedRepo(repo);
+    setRepoUrl(repo.cloneUrl);
+  }
 
   function updateProvider(backend: Backend, patch: Partial<ProviderRowState>) {
     setProviderState((prev) => ({ ...prev, [backend]: { ...prev[backend], ...patch } }));
@@ -135,7 +192,82 @@ export function NewAudit({ user, onLogout }: { user: PublicUser; onLogout: () =>
       <h2>New audit</h2>
       <Card style={{ maxWidth: 560 }}>
         <form onSubmit={submit} className="u-stack" noValidate>
-          <Field label="Repository URL" helper="Public https GitHub/GitLab URL">
+          {githubConnected && repos && repos.length > 0 && (
+            <div className="ui-repo-picker">
+              <span className="ui-field__label">Your GitHub repositories</span>
+              <div className="ui-repo-picker__search">
+                <SearchIcon className="ui-repo-picker__search-icon" width={16} height={16} />
+                <Input
+                  type="text"
+                  className="ui-repo-picker__search-input"
+                  placeholder="Filter repositories…"
+                  aria-label="Filter repositories"
+                  autoComplete="off"
+                  value={repoSearch}
+                  onChange={(e) => setRepoSearch(e.target.value)}
+                />
+              </div>
+              <ul className="ui-repo-picker__list" role="listbox" aria-label="GitHub repositories">
+                {filteredRepos.map((repo) => {
+                  const selected = selectedRepo?.fullName === repo.fullName;
+                  return (
+                    <li key={repo.fullName}>
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected={selected}
+                        className={["ui-repo-picker__row", selected ? "ui-repo-picker__row--selected" : ""]
+                          .filter(Boolean)
+                          .join(" ")}
+                        onClick={() => selectRepo(repo)}
+                      >
+                        <span className="ui-repo-picker__name">{repo.fullName}</span>
+                        <Badge status={repo.private ? "medium" : "low"}>
+                          {repo.private ? "Private" : "Public"}
+                        </Badge>
+                      </button>
+                    </li>
+                  );
+                })}
+                {filteredRepos.length === 0 && (
+                  <li className="ui-repo-picker__empty u-text-sm u-muted">
+                    No repositories match “{repoSearch}”.
+                  </li>
+                )}
+              </ul>
+              {reposTruncated && (
+                <p className="u-text-sm u-muted" style={{ margin: "0.5rem 0 0" }}>
+                  Showing your 300 most recently-updated repos — paste a URL to audit another.
+                </p>
+              )}
+              {selectedRepo && (
+                <p className="u-text-sm" style={{ margin: "0.5rem 0 0" }}>
+                  Selected: <strong style={{ color: "var(--fg)" }}>{selectedRepo.fullName}</strong>
+                </p>
+              )}
+              <p className="u-text-sm u-muted" style={{ margin: "0.5rem 0 0" }}>
+                Private repos in an org that enforces OAuth-app approval may not appear until an org
+                owner approves the app.
+              </p>
+            </div>
+          )}
+
+          {githubNotice === "reauth" && (
+            <p className="ui-field__error">
+              Your GitHub connection expired — <Link to="/settings">reconnect in Settings</Link>. Org
+              repos may also require an owner to approve the OAuth app.
+            </p>
+          )}
+          {githubNotice === "unavailable" && (
+            <p className="u-text-sm u-muted">
+              Couldn't reach GitHub right now — paste a repo URL instead.
+            </p>
+          )}
+
+          <Field
+            label={githubConnected ? "Or paste a repository URL" : "Repository URL"}
+            helper="Public https GitHub/GitLab URL"
+          >
             {(props) => (
               <Input
                 {...props}
@@ -143,7 +275,10 @@ export function NewAudit({ user, onLogout }: { user: PublicUser; onLogout: () =>
                 placeholder="https://github.com/org/repo"
                 autoComplete="off"
                 value={repoUrl}
-                onChange={(e) => setRepoUrl(e.target.value)}
+                onChange={(e) => {
+                  setRepoUrl(e.target.value);
+                  if (selectedRepo && e.target.value !== selectedRepo.cloneUrl) setSelectedRepo(null);
+                }}
                 required
               />
             )}

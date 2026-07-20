@@ -135,3 +135,67 @@ describe("NewAudit page", () => {
     );
   });
 });
+
+describe("NewAudit — GitHub repo picker", () => {
+  const repos = [
+    {
+      fullName: "octocat/alpha",
+      private: false,
+      cloneUrl: "https://github.com/octocat/alpha.git",
+      defaultBranch: "main",
+      updatedAt: "2026-01-01T00:00:00Z",
+    },
+    {
+      fullName: "octocat/secret",
+      private: true,
+      cloneUrl: "https://github.com/octocat/secret.git",
+      defaultBranch: "main",
+      updatedAt: "2026-01-02T00:00:00Z",
+    },
+  ];
+
+  it("filters the picker and sets repoUrl to the selected repo's cloneUrl", async () => {
+    vi.spyOn(api, "listKeys").mockResolvedValue({ keys: [] });
+    vi.spyOn(api, "githubStatus").mockResolvedValue({ configured: true, connected: true, login: "octocat" });
+    vi.spyOn(api, "githubRepos").mockResolvedValue({ repos, truncated: false });
+
+    renderPage();
+
+    await waitFor(() => expect(screen.getByRole("option", { name: /octocat\/alpha/i })).toBeTruthy());
+
+    fireEvent.change(screen.getByLabelText(/filter repositories/i), { target: { value: "secret" } });
+
+    await waitFor(() => expect(screen.queryByRole("option", { name: /octocat\/alpha/i })).toBeNull());
+
+    fireEvent.click(screen.getByRole("option", { name: /octocat\/secret/i }));
+
+    const urlInput = screen.getByLabelText(/repository url/i) as HTMLInputElement;
+    expect(urlInput.value).toBe("https://github.com/octocat/secret.git");
+  });
+
+  it("falls back to manual URL entry with a reconnect hint when repos need reauth", async () => {
+    vi.spyOn(api, "listKeys").mockResolvedValue({ keys: [] });
+    vi.spyOn(api, "githubStatus").mockResolvedValue({ configured: true, connected: true, login: "octocat" });
+    vi.spyOn(api, "githubRepos").mockRejectedValue(
+      new api.ApiError("github_reauth_required", 409, "github_reauth_required")
+    );
+    vi.spyOn(api, "createAudit").mockResolvedValue({ id: 55 });
+
+    renderPage();
+
+    await waitFor(() => expect(screen.getByText(/reconnect in settings/i)).toBeTruthy());
+
+    fireEvent.change(screen.getByLabelText(/repository url/i), {
+      target: { value: "https://github.com/org/repo" },
+    });
+    fireEvent.click(screen.getByRole("checkbox", { name: /^claude$/i }));
+    fireEvent.change(screen.getByLabelText(/claude api key/i), { target: { value: "sk-test-123" } });
+    fireEvent.click(screen.getByRole("button", { name: /start audit/i }));
+
+    await waitFor(() =>
+      expect(api.createAudit).toHaveBeenCalledWith(
+        expect.objectContaining({ repoUrl: "https://github.com/org/repo" })
+      )
+    );
+  });
+});

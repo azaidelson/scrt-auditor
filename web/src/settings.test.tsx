@@ -13,9 +13,9 @@ afterEach(() => {
 
 const user: PublicUser = { id: 1, email: "dev@example.com", createdAt: "2026-01-01T00:00:00Z" };
 
-function renderPage() {
+function renderPage(entry = "/settings") {
   return render(
-    <MemoryRouter>
+    <MemoryRouter initialEntries={[entry]}>
       <Settings user={user} onLogout={() => {}} />
     </MemoryRouter>
   );
@@ -49,5 +49,59 @@ describe("Settings page", () => {
     fireEvent.click(saveButtons[1]);
 
     await waitFor(() => expect(api.saveKey).toHaveBeenCalledWith("openai", "sk-openai-test"));
+  });
+});
+
+describe("Settings — GitHub section", () => {
+  it("hides the GitHub section when the feature is not configured", async () => {
+    vi.spyOn(api, "listKeys").mockResolvedValue({ keys: [] });
+    vi.spyOn(api, "githubStatus").mockResolvedValue({ configured: false, connected: false });
+
+    renderPage();
+
+    await waitFor(() => expect(api.githubStatus).toHaveBeenCalled());
+    await waitFor(() =>
+      expect(screen.queryByRole("heading", { name: /^github$/i })).toBeNull()
+    );
+    expect(screen.queryByRole("button", { name: /connect github/i })).toBeNull();
+  });
+
+  it("shows a Connect button when configured but not connected", async () => {
+    vi.spyOn(api, "listKeys").mockResolvedValue({ keys: [] });
+    vi.spyOn(api, "githubStatus").mockResolvedValue({ configured: true, connected: false });
+
+    renderPage();
+
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /connect github/i })).toBeTruthy()
+    );
+  });
+
+  it("shows @login + Disconnect when connected, and disconnecting returns to the connect state", async () => {
+    vi.spyOn(api, "listKeys").mockResolvedValue({ keys: [] });
+    vi.spyOn(api, "githubStatus")
+      .mockResolvedValueOnce({ configured: true, connected: true, login: "octocat", scope: "repo" })
+      .mockResolvedValueOnce({ configured: true, connected: false });
+    const disconnect = vi.spyOn(api, "disconnectGithub").mockResolvedValue(undefined);
+
+    renderPage();
+
+    await waitFor(() => expect(screen.getByText(/connected as @octocat/i)).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: /disconnect/i }));
+
+    await waitFor(() => expect(disconnect).toHaveBeenCalled());
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /connect github/i })).toBeTruthy()
+    );
+  });
+
+  it("shows the success message when redirected back with ?github=connected", async () => {
+    vi.spyOn(api, "listKeys").mockResolvedValue({ keys: [] });
+    vi.spyOn(api, "githubStatus").mockResolvedValue({ configured: true, connected: false });
+
+    renderPage("/settings?github=connected");
+
+    await waitFor(() => expect(screen.getByText(/github connected/i)).toBeTruthy());
   });
 });

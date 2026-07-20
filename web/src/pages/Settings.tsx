@@ -1,11 +1,22 @@
 import { useEffect, useState } from "react";
-import { listKeys, saveKey, deleteKey, type PublicUser, type SavedKey } from "../api.js";
+import { useSearchParams } from "react-router-dom";
+import {
+  listKeys,
+  saveKey,
+  deleteKey,
+  githubStatus,
+  disconnectGithub,
+  type PublicUser,
+  type SavedKey,
+  type GithubStatus,
+} from "../api.js";
 import { AppShell } from "../ui/AppShell.js";
 import { Card } from "../ui/Card.js";
 import { Field } from "../ui/Field.js";
 import { Input } from "../ui/Input.js";
 import { Button } from "../ui/Button.js";
 import { Spinner } from "../ui/Spinner.js";
+import { GithubIcon } from "../ui/icons.js";
 
 const NAV_LINKS = [
   { to: "/", label: "Dashboard" },
@@ -26,6 +37,154 @@ function formatDate(iso?: string): string {
   if (!iso) return "—";
   const d = new Date(iso);
   return Number.isNaN(d.getTime()) ? "—" : d.toLocaleString();
+}
+
+type GithubFlash = { kind: "success" | "warning" | "error"; text: string };
+
+function flashForParam(value: string | null): GithubFlash | null {
+  switch (value) {
+    case "connected":
+      return { kind: "success", text: "GitHub connected." };
+    case "scope":
+      return {
+        kind: "warning",
+        text: "You need to grant the 'repo' scope to connect — private repos require it.",
+      };
+    case "error":
+      return { kind: "error", text: "GitHub connection failed, please try again." };
+    default:
+      return null;
+  }
+}
+
+function GithubSection() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [status, setStatus] = useState<GithubStatus | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [flash, setFlash] = useState<GithubFlash | null>(null);
+
+  // Read (and then strip) the ?github= redirect param exactly once on mount.
+  useEffect(() => {
+    const value = searchParams.get("github");
+    if (value === null) return;
+    setFlash(flashForParam(value));
+    const next = new URLSearchParams(searchParams);
+    next.delete("github");
+    setSearchParams(next, { replace: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    githubStatus()
+      .then((s) => {
+        if (!cancelled) setStatus(s);
+      })
+      .catch((err) => {
+        if (!cancelled) setError((err as Error).message);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  async function handleDisconnect() {
+    setBusy(true);
+    setError(null);
+    try {
+      await disconnectGithub();
+      const fresh = await githubStatus();
+      setStatus(fresh);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function connect() {
+    window.location.href = "/api/github/connect";
+  }
+
+  // Feature not available on this deployment: render nothing (but still show a
+  // dismissable redirect flash if the OAuth flow bounced us back here).
+  const showBody = loading || (status?.configured ?? false);
+  if (!flash && !showBody) return null;
+
+  return (
+    <section className="ui-github" style={{ maxWidth: 640, marginTop: "2.5rem" }}>
+      <h3 className="u-row" style={{ gap: "0.5rem", marginBottom: "0.75rem" }}>
+        <GithubIcon width={20} height={20} />
+        GitHub
+      </h3>
+
+      {flash && (
+        <div className={`ui-github-flash ui-github-flash--${flash.kind}`} role="status">
+          <span>{flash.text}</span>
+          <button
+            type="button"
+            className="ui-github-flash__dismiss"
+            aria-label="Dismiss message"
+            onClick={() => setFlash(null)}
+          >
+            &times;
+          </button>
+        </div>
+      )}
+
+      {showBody && (
+        <Card>
+          {loading && (
+            <div className="u-row u-muted">
+              <Spinner size={18} />
+              <span>Checking GitHub connection…</span>
+            </div>
+          )}
+
+          {!loading && status?.configured && !status.connected && (
+            <div className="u-stack" style={{ gap: "0.75rem" }}>
+              <p className="u-text-sm u-muted" style={{ margin: 0 }}>
+                Connect your GitHub account to browse and audit your repositories — including private
+                ones — without pasting a personal access token each time.
+              </p>
+              <div>
+                <Button onClick={connect}>Connect GitHub</Button>
+              </div>
+            </div>
+          )}
+
+          {!loading && status?.connected && (
+            <div className="u-stack" style={{ gap: "0.75rem" }}>
+              <div
+                className="u-row"
+                style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.75rem" }}
+              >
+                <div className="u-stack" style={{ gap: "0.2rem" }}>
+                  <strong style={{ color: "var(--fg)" }}>Connected as @{status.login}</strong>
+                  {status.scope && (
+                    <span className="u-text-sm u-muted">Scope: {status.scope}</span>
+                  )}
+                  {status.connectedAt && (
+                    <span className="u-text-sm u-muted">Connected {formatDate(status.connectedAt)}</span>
+                  )}
+                </div>
+                <Button variant="danger" size="sm" loading={busy} onClick={handleDisconnect}>
+                  Disconnect
+                </Button>
+              </div>
+            </div>
+          )}
+
+          {error && <p className="ui-field__error" style={{ marginTop: "0.75rem" }}>{error}</p>}
+        </Card>
+      )}
+    </section>
+  );
 }
 
 export function Settings({ user, onLogout }: { user: PublicUser; onLogout: () => void }) {
@@ -178,6 +337,8 @@ export function Settings({ user, onLogout }: { user: PublicUser; onLogout: () =>
           })}
         </div>
       )}
+
+      <GithubSection />
     </AppShell>
   );
 }
