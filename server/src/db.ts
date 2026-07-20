@@ -54,6 +54,17 @@ CREATE TABLE IF NOT EXISTS provider_keys (
   updated_at TEXT NOT NULL,
   PRIMARY KEY (user_id, backend)
 );
+CREATE TABLE IF NOT EXISTS github_connections (
+  user_id        INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  github_login   TEXT    NOT NULL,
+  github_user_id INTEGER NOT NULL,
+  ciphertext     TEXT    NOT NULL,
+  iv             TEXT    NOT NULL,
+  tag            TEXT    NOT NULL,
+  scope          TEXT    NOT NULL,
+  connected_at   TEXT    NOT NULL,
+  updated_at     TEXT    NOT NULL
+);
 `;
 
 export function cleanupOrphanedAudits(db: Db): void {
