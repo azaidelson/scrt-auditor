@@ -4,6 +4,7 @@ import { auditRequestSchema, type ModelBackend } from "@auditor/shared";
 import type { Db } from "../db.js";
 import { makeRequireAuth, type AuthDeps } from "../auth/routes.js";
 import { getProviderKey } from "../keys/store.js";
+import { resolveCloneToken } from "./cloneToken.js";
 import type { AuditWorker, AuditEvent } from "./worker.js";
 
 export interface AuditRoutesDeps extends AuthDeps {
@@ -63,11 +64,15 @@ export function registerAuditRoutes(app: FastifyInstance, deps: AuditRoutesDeps)
       .run(userId, repoUrl, firstBackend, firstBackend, prompt, "queued", createdAt);
     const id = Number(info.lastInsertRowid);
 
+    // An explicit request token wins; otherwise fall back to the user's connected
+    // GitHub token for github.com repos (see resolveCloneToken).
+    const cloneToken = resolveCloneToken(db, kek, userId, repoUrl, githubToken);
+
     worker.enqueue({
       auditId: id,
       repoUrl,
       prompt,
-      githubToken,
+      githubToken: cloneToken,
       providers: resolvedProviders,
     });
 
