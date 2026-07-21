@@ -141,12 +141,37 @@ describe("parseFindings", () => {
   });
 });
 
-function fakeAssistantMessage(parentToolUseId: string | null) {
+function fakeAssistantMessage(parentToolUseId: string | null, content: any[] = []) {
   return {
     type: "assistant" as const,
-    message: { id: "msg1", content: [] } as any,
+    message: { id: "msg1", content } as any,
     parent_tool_use_id: parentToolUseId,
     uuid: "u1",
+    session_id: "s1",
+  };
+}
+
+/** The orchestrator spawning a security-auditor via the Agent tool. */
+function fakeSpawn(toolUseId: string, description: string) {
+  return fakeAssistantMessage(null, [
+    { type: "tool_use", id: toolUseId, name: "Agent", input: { description, subagent_type: "security-auditor" } },
+  ]);
+}
+
+/** A tool call made from inside the subagent identified by `parentToolUseId`. */
+function fakeSubagentTool(parentToolUseId: string, name: string, input: Record<string, unknown>) {
+  return fakeAssistantMessage(parentToolUseId, [
+    { type: "tool_use", id: `${parentToolUseId}-x`, name, input },
+  ]);
+}
+
+/** The tool_result the orchestrator receives when a subagent returns. */
+function fakeToolResult(toolUseId: string) {
+  return {
+    type: "user" as const,
+    message: { role: "user", content: [{ type: "tool_result", tool_use_id: toolUseId, content: "done" }] } as any,
+    parent_tool_use_id: null,
+    uuid: "u3",
     session_id: "s1",
   };
 }
@@ -213,8 +238,84 @@ describe("runAudit", () => {
     expect(result.rawResult).toContain("SQLi");
     expect(result.modelId).toBe("sonnet");
 
-    expect(events.some((e) => e.type.startsWith("subagent-"))).toBe(true);
     expect(events.some((e) => e.type === "done")).toBe(true);
+  });
+
+  it("reports one spawn per subagent, attributes tool calls to it, and finishes on its tool_result", async () => {
+    const events: EngineProgress[] = [];
+    const queryFn = () =>
+      gen([
+        fakeSpawn("t1", "auth & session handling"),
+        fakeSpawn("t2", "input validation in API routes"),
+        // Many messages from the SAME subagent must NOT re-announce it.
+        fakeSubagentTool("t1", "Grep", { pattern: "jwt.verify", path: "/tmp/some-repo/server/src" }),
+        fakeSubagentTool("t1", "Read", { file_path: "/tmp/some-repo/server/src/auth/session.ts" }),
+        fakeSubagentTool("t2", "Glob", { pattern: "**/routes/*.ts" }),
+        fakeToolResult("t1"),
+        fakeToolResult("t2"),
+        fakeResult(JSON.stringify([]), 0.01),
+      ]) as any;
+
+    await runAudit({
+      repoDir: "/tmp/some-repo",
+      prompt: "audit",
+      agentCount: 2,
+      onProgress: (ev) => events.push(ev),
+      queryFn,
+    });
+
+    expect(events.filter((e) => e.type === "subagent-spawned")).toEqual([
+      { type: "subagent-spawned", agent: 1, task: "auth & session handling" },
+      { type: "subagent-spawned", agent: 2, task: "input validation in API routes" },
+    ]);
+
+    expect(events.filter((e) => e.type === "subagent-tool")).toEqual([
+      { type: "subagent-tool", agent: 1, tool: "Grep", target: '"jwt.verify" in server/src' },
+      { type: "subagent-tool", agent: 1, tool: "Read", target: "server/src/auth/session.ts" },
+      { type: "subagent-tool", agent: 2, tool: "Glob", target: "**/routes/*.ts" },
+    ]);
+
+    expect(events.filter((e) => e.type === "subagent-finished")).toEqual([
+      { type: "subagent-finished", agent: 1 },
+      { type: "subagent-finished", agent: 2 },
+    ]);
+
+    expect(events.find((e) => e.type === "reconciling")).toEqual({ type: "reconciling", agents: 2 });
+  });
+
+  it("announces a subagent seen only via its own messages, and never twice", async () => {
+    const events: EngineProgress[] = [];
+    const queryFn = () =>
+      gen([
+        fakeSubagentTool("orphan", "Read", { file_path: "/tmp/some-repo/a.ts" }),
+        fakeSubagentTool("orphan", "Read", { file_path: "/tmp/some-repo/b.ts" }),
+        fakeResult(JSON.stringify([]), 0.01),
+      ]) as any;
+
+    await runAudit({ repoDir: "/tmp/some-repo", prompt: "audit", onProgress: (ev) => events.push(ev), queryFn });
+
+    expect(events.filter((e) => e.type === "subagent-spawned")).toEqual([
+      { type: "subagent-spawned", agent: 1, task: "unspecified scope" },
+    ]);
+    expect(events.filter((e) => e.type === "subagent-tool")).toHaveLength(2);
+  });
+
+  it("logs orchestrator-level tool calls separately from subagent ones", async () => {
+    const events: EngineProgress[] = [];
+    const queryFn = () =>
+      gen([
+        fakeAssistantMessage(null, [
+          { type: "tool_use", id: "o1", name: "Glob", input: { pattern: "**/*.ts" } },
+        ]),
+        fakeResult(JSON.stringify([]), 0.01),
+      ]) as any;
+
+    await runAudit({ repoDir: "/tmp/some-repo", prompt: "audit", onProgress: (ev) => events.push(ev), queryFn });
+
+    expect(events.filter((e) => e.type === "orchestrator-tool")).toEqual([
+      { type: "orchestrator-tool", tool: "Glob", target: "**/*.ts" },
+    ]);
+    expect(events.some((e) => e.type === "subagent-spawned")).toBe(false);
   });
 
   it("uses the LAST successful result message when multiple are yielded", async () => {

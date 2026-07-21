@@ -676,7 +676,7 @@ describe("AuditWorker", () => {
       const workDir = tmpDir("worker-workdir-");
       const cloneRepo = vi.fn(async () => ({ dir: tmpDir("worker-clone-"), commit: "c" }));
       const runAudit = vi.fn(async (opts: any) => {
-        opts.onProgress?.({ type: "subagent-started", detail: "1" });
+        opts.onProgress?.({ type: "subagent-spawned", agent: 1, task: "auth" });
         opts.onProgress?.({ type: "done" });
         return { findings: [], agents: [], costUsd: 0, rawResult: "[]" };
       });

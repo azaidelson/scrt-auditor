@@ -2,10 +2,17 @@ import { query } from "@anthropic-ai/claude-agent-sdk";
 import type { CanUseTool, Options, Query, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { findingSchema, type Finding } from "@auditor/shared";
 
-export type EngineProgress = {
-  type: "subagent-started" | "subagent-finished" | "reconciling" | "done";
-  detail?: string;
-};
+export type EngineProgress =
+  /** The orchestrator spawned a security-auditor via the Agent tool. */
+  | { type: "subagent-spawned"; agent: number; task: string }
+  /** A subagent invoked a read-only tool. `target` is the file/pattern it acted on. */
+  | { type: "subagent-tool"; agent: number; tool: string; target: string }
+  /** The orchestrator itself invoked a tool (i.e. not inside any subagent). */
+  | { type: "orchestrator-tool"; tool: string; target: string }
+  /** The Agent tool_use for this subagent returned - its investigation is over. */
+  | { type: "subagent-finished"; agent: number }
+  | { type: "reconciling"; agents: number }
+  | { type: "done" };
 
 export type QueryFn = (params: { prompt: string; options?: Options }) => Query;
 
@@ -139,6 +146,46 @@ function extractJsonArrayText(text: string): string | null {
   return null;
 }
 
+function truncate(text: string, max: number): string {
+  const oneLine = text.replace(/\s+/g, " ").trim();
+  return oneLine.length > max ? `${oneLine.slice(0, max - 1)}…` : oneLine;
+}
+
+/**
+ * Renders a tool_use input as a short human-readable target for the audit log,
+ * e.g. Read -> "server/src/auth.ts", Grep -> `"jwt.verify" in server/src`.
+ * Absolute paths inside the cloned repo are shown repo-relative, since the
+ * clone directory is a meaningless temp path to whoever reads the log.
+ */
+export function describeToolTarget(
+  tool: string,
+  input: Record<string, unknown>,
+  repoDir: string
+): string {
+  const rel = (value: unknown): string => {
+    if (typeof value !== "string" || value.length === 0) return "";
+    if (!value.startsWith(repoDir)) return value;
+    return value.slice(repoDir.length).replace(/^\/+/, "") || ".";
+  };
+  const withPath = (pattern: string, path: unknown): string => {
+    const where = rel(path);
+    return [pattern, where && `in ${where}`].filter(Boolean).join(" ") || "the repository";
+  };
+
+  switch (tool) {
+    case "Read":
+      return rel(input.file_path) || "a file";
+    case "Grep":
+      return withPath(typeof input.pattern === "string" ? `"${input.pattern}"` : "", input.path);
+    case "Glob":
+      return withPath(typeof input.pattern === "string" ? input.pattern : "", input.path);
+    default: {
+      const first = Object.values(input).find((v) => typeof v === "string" && v.length > 0);
+      return typeof first === "string" ? truncate(first, 80) : "";
+    }
+  }
+}
+
 export async function runAudit(opts: AuditEngineOptions): Promise<AuditEngineResult> {
   const queryFn = opts.queryFn ?? (query as unknown as QueryFn);
   const agentCount = opts.agentCount ?? 1;
@@ -189,17 +236,93 @@ export async function runAudit(opts: AuditEngineOptions): Promise<AuditEngineRes
 
   let lastSuccess: Extract<SDKMessage, { type: "result"; subtype: "success" }> | undefined;
 
+  // Subagents are identified by the id of the orchestrator's Agent tool_use;
+  // every message they emit carries it as parent_tool_use_id. We map each one
+  // to a small ordinal so the log can say "[2] Read ..." instead of repeating
+  // an opaque toolu_... id.
+  const agentOrdinals = new Map<string, number>();
+  const finishedAgents = new Set<string>();
+  let agentCounter = 0;
+
+  /** Registers a subagent (idempotent), announcing it the first time we see it. */
+  const announce = (toolUseId: string, task: string | null): number => {
+    const known = agentOrdinals.get(toolUseId);
+    if (known !== undefined) return known;
+    agentCounter += 1;
+    agentOrdinals.set(toolUseId, agentCounter);
+    // `task` is null when a subagent's own message reaches us before (or
+    // without) the spawning Agent tool_use - announce it anyway so its
+    // subsequent tool calls aren't attributed to an agent nobody saw start.
+    opts.onProgress?.({
+      type: "subagent-spawned",
+      agent: agentCounter,
+      task: task ?? "unspecified scope",
+    });
+    return agentCounter;
+  };
+
+  const contentBlocks = (message: unknown): Record<string, unknown>[] => {
+    const content = (message as { message?: { content?: unknown } }).message?.content;
+    return Array.isArray(content) ? (content as Record<string, unknown>[]) : [];
+  };
+
   for await (const message of generator) {
-    if (message.type === "assistant" && message.parent_tool_use_id != null) {
-      opts.onProgress?.({ type: "subagent-started", detail: message.parent_tool_use_id });
+    if (message.type === "assistant") {
+      const parent = message.parent_tool_use_id;
+      for (const block of contentBlocks(message)) {
+        if (block.type !== "tool_use") continue;
+        const tool = typeof block.name === "string" ? block.name : "";
+        const input = (block.input ?? {}) as Record<string, unknown>;
+
+        if (parent == null) {
+          // Emitted by the orchestrator itself.
+          if (tool === "Agent" || tool === "Task") {
+            const task =
+              typeof input.description === "string"
+                ? input.description
+                : typeof input.subagent_type === "string"
+                  ? input.subagent_type
+                  : null;
+            announce(String(block.id), task && truncate(task, 100));
+          } else {
+            opts.onProgress?.({
+              type: "orchestrator-tool",
+              tool,
+              target: describeToolTarget(tool, input, opts.repoDir),
+            });
+          }
+        } else {
+          opts.onProgress?.({
+            type: "subagent-tool",
+            agent: announce(parent, null),
+            tool,
+            target: describeToolTarget(tool, input, opts.repoDir),
+          });
+        }
+      }
     }
+
+    // The Agent tool_use's result comes back to the orchestrator as a
+    // tool_result - that, not the run-level `result` message, is when a
+    // subagent has actually finished.
+    if (message.type === "user" && message.parent_tool_use_id == null) {
+      for (const block of contentBlocks(message)) {
+        if (block.type !== "tool_result") continue;
+        const id = String(block.tool_use_id ?? "");
+        const agent = agentOrdinals.get(id);
+        if (agent !== undefined && !finishedAgents.has(id)) {
+          finishedAgents.add(id);
+          opts.onProgress?.({ type: "subagent-finished", agent });
+        }
+      }
+    }
+
     if (message.type === "result" && message.subtype === "success") {
       lastSuccess = message;
-      opts.onProgress?.({ type: "subagent-finished" });
     }
   }
 
-  opts.onProgress?.({ type: "reconciling" });
+  opts.onProgress?.({ type: "reconciling", agents: agentOrdinals.size });
 
   if (!lastSuccess) {
     throw new Error("Audit engine run produced no successful result message.");

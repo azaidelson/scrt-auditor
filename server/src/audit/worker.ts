@@ -5,7 +5,7 @@ import { AUDITOR_VERSION, type ModelBackend, type Finding } from "@auditor/share
 import type { Db } from "../db.js";
 import type { Backend } from "./shim.js";
 import { cloneRepo as defaultCloneRepo } from "./clone.js";
-import { runAudit as defaultRunAudit } from "./engine.js";
+import { runAudit as defaultRunAudit, type EngineProgress } from "./engine.js";
 import { renderReportHtml as defaultRenderReportHtml, type ReportData } from "../report/template.js";
 import { renderPdf as defaultRenderPdf } from "../report/pdf.js";
 import { buildManifest } from "../sign/manifest.js";
@@ -119,6 +119,37 @@ function mapAgents(agents: string[], fallbackModelId: string): { role: string; m
     if (idx === -1) return { role: entry, modelId: fallbackModelId };
     return { role: entry.slice(0, idx), modelId: entry.slice(idx + 1) };
   });
+}
+
+/**
+ * Turns a structured engine progress event into the `{phase, message}` pair
+ * written to audit_events. Subagent activity is prefixed with the agent's
+ * ordinal so interleaved output from concurrent auditors stays attributable.
+ */
+export function formatEngineProgress(ev: EngineProgress): { phase: string; message: string } {
+  switch (ev.type) {
+    case "subagent-spawned":
+      return { phase: "agent-spawned", message: `Subagent ${ev.agent} started: ${ev.task}` };
+    case "subagent-tool":
+      return {
+        phase: "agent-tool",
+        message: `[${ev.agent}] ${ev.tool}${ev.target ? ` ${ev.target}` : ""}`,
+      };
+    case "orchestrator-tool":
+      return {
+        phase: "agent-tool",
+        message: `Orchestrator ${ev.tool}${ev.target ? ` ${ev.target}` : ""}`,
+      };
+    case "subagent-finished":
+      return { phase: "agent-done", message: `Subagent ${ev.agent} finished` };
+    case "reconciling":
+      return {
+        phase: "agent",
+        message: `Reconciling output from ${ev.agents} subagent${ev.agents === 1 ? "" : "s"}`,
+      };
+    case "done":
+      return { phase: "agent", message: "Pass complete" };
+  }
 }
 
 export class AuditWorker {
@@ -275,15 +306,8 @@ export class AuditWorker {
             agentCount: provider.agentCount,
             signal: controller.signal,
             onProgress: (ev) => {
-              const message =
-                ev.type === "subagent-started"
-                  ? "Subagent started"
-                  : ev.type === "subagent-finished"
-                    ? "Subagent finished"
-                    : ev.type === "reconciling"
-                      ? "Reconciling subagent output"
-                      : "Pass complete"; // ev.type === "done"
-              this.logEvent(job.auditId, "agent", message);
+              const { phase, message } = formatEngineProgress(ev);
+              this.logEvent(job.auditId, phase, message);
             },
           });
           for (const finding of result.findings) {
