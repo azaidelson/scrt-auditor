@@ -32,8 +32,11 @@ jobs:
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          username: azaidelson
+          # The scrt-auditor GHCR package was created by manual local pushes and is
+          # not linked to this repo, so the default GITHUB_TOKEN gets 403 on push.
+          # Use a user token that owns the package (write:packages).
+          password: ${{ secrets.GHCR_TOKEN }}
 
       - name: Build & push
         id: build
