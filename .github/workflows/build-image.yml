@@ -4,6 +4,12 @@ name: Build & push app image
 # No local Docker needed — the runner builds the multi-stage image.
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - feat/verifiable-proof-envelope
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
 
 concurrency:
   group: build-image-${{ github.ref }}

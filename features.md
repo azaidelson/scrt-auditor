@@ -15,6 +15,14 @@ more capable auditor — same repo + prompt — and surface what changed. Sketch
   prior run so the user sees what the stronger model newly caught or cleared.
 - Each re-audit produces its own signed, independently-verifiable bundle.
 
+### Pre-flight check of API tokens before starting an audit
+Before an audit is enqueued, validate each selected provider's API key (pasted or
+saved) with a cheap authenticated call to that provider, so a bad/expired key fails
+fast at submit time instead of deep inside the run. On failure, show which
+provider's key is bad and let the user fix it inline (edit the pasted key or update
+the saved one in Settings) without losing the rest of the form. Keep the validation
+call minimal (e.g. a tiny models/whoami request) and never log the key.
+
 ### Delete audits from the dashboard
 Let users delete their own audits from the dashboard (remove the row + associated
 report/bundle artifacts, owner-scoped). Confirm before deleting; hard-delete the
