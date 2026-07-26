@@ -84,14 +84,19 @@ function makeApp(): { app: FastifyInstance; db: Db } {
   return { app, db };
 }
 
-/** Begin the Google login and return the OAuth state minted in the redirect. */
-async function beginLogin(app: FastifyInstance): Promise<string> {
+/** Begin the Google login; return the minted state AND the state cookie the
+ * server set, so callback injects can present it (double-submit CSRF check). */
+async function beginLogin(app: FastifyInstance): Promise<{ state: string; cookie: string }> {
   const res = await app.inject({ method: "GET", url: "/api/auth/google" });
   expect(res.statusCode).toBe(302);
   const location = res.headers.location as string;
   const state = new URL(location).searchParams.get("state");
   expect(state).toBeTruthy();
-  return state!;
+  const setCookie = res.headers["set-cookie"];
+  const raw = Array.isArray(setCookie) ? setCookie[0] : (setCookie as string);
+  expect(raw).toBeTruthy();
+  const cookie = raw.split(";")[0]; // "oauth_login_state=<value>"
+  return { state: state!, cookie };
 }
 
 describe("auth providers", () => {
@@ -158,10 +163,11 @@ describe("GET /api/auth/google", () => {
 describe("GET /api/auth/google/callback", () => {
   it("logs in, sets a session cookie, and creates user + identity rows", async () => {
     const { app, db } = makeApp();
-    const state = await beginLogin(app);
+    const { state, cookie } = await beginLogin(app);
     const cb = await app.inject({
       method: "GET",
       url: `/api/auth/google/callback?code=goodcode&state=${state}`,
+      headers: { cookie },
     });
     expect(cb.statusCode).toBe(302);
     expect(cb.headers.location).toBe("/");
@@ -178,16 +184,46 @@ describe("GET /api/auth/google/callback", () => {
     expect(identity?.user_id).toBe(user!.id);
   });
 
+  it("rejects a valid state with NO matching cookie (login-CSRF defense)", async () => {
+    const { app, db } = makeApp();
+    const { state } = await beginLogin(app);
+    // Attacker replays a server-minted (code, state) into a browser that never
+    // started the flow -> no oauth_login_state cookie -> must be rejected.
+    const cb = await app.inject({
+      method: "GET",
+      url: `/api/auth/google/callback?code=goodcode&state=${state}`,
+    });
+    expect(cb.statusCode).toBe(302);
+    expect(cb.headers.location).toBe("/login?social=error");
+    const count = db.prepare("SELECT COUNT(*) AS c FROM users").get() as { c: number };
+    expect(count.c).toBe(0);
+  });
+
+  it("rejects when the cookie does not match the returned state", async () => {
+    const { app, db } = makeApp();
+    const { state } = await beginLogin(app);
+    const cb = await app.inject({
+      method: "GET",
+      url: `/api/auth/google/callback?code=goodcode&state=${state}`,
+      headers: { cookie: "oauth_login_state=some-other-value" },
+    });
+    expect(cb.statusCode).toBe(302);
+    expect(cb.headers.location).toBe("/login?social=error");
+    const count = db.prepare("SELECT COUNT(*) AS c FROM users").get() as { c: number };
+    expect(count.c).toBe(0);
+  });
+
   it("accepts email_verified arriving as the string \"true\"", async () => {
     const { app, db } = makeApp();
     onUserinfo = () => ({
       code: 200,
       payload: { sub: "g-str", email: "strbool@example.com", email_verified: "true" },
     });
-    const state = await beginLogin(app);
+    const { state, cookie } = await beginLogin(app);
     const cb = await app.inject({
       method: "GET",
       url: `/api/auth/google/callback?code=goodcode&state=${state}`,
+      headers: { cookie },
     });
     expect(cb.statusCode).toBe(302);
     expect(cb.headers.location).toBe("/");
@@ -205,10 +241,11 @@ describe("GET /api/auth/google/callback", () => {
       .run("person@example.com", "somehash", new Date().toISOString());
     const existingId = Number(info.lastInsertRowid);
 
-    const state = await beginLogin(app);
+    const { state, cookie } = await beginLogin(app);
     const cb = await app.inject({
       method: "GET",
       url: `/api/auth/google/callback?code=goodcode&state=${state}`,
+      headers: { cookie },
     });
     expect(cb.statusCode).toBe(302);
     expect(cb.headers.location).toBe("/");
@@ -227,10 +264,11 @@ describe("GET /api/auth/google/callback", () => {
 
   it("redirects to error when code is missing", async () => {
     const { app, db } = makeApp();
-    const state = await beginLogin(app);
+    const { state, cookie } = await beginLogin(app);
     const cb = await app.inject({
       method: "GET",
       url: `/api/auth/google/callback?state=${state}`,
+      headers: { cookie },
     });
     expect(cb.statusCode).toBe(302);
     expect(cb.headers.location).toBe("/login?social=error");
@@ -252,10 +290,11 @@ describe("GET /api/auth/google/callback", () => {
 
   it("redirects to error when Google returns error=access_denied", async () => {
     const { app } = makeApp();
-    const state = await beginLogin(app);
+    const { state, cookie } = await beginLogin(app);
     const cb = await app.inject({
       method: "GET",
       url: `/api/auth/google/callback?error=access_denied&state=${state}`,
+      headers: { cookie },
     });
     expect(cb.statusCode).toBe(302);
     expect(cb.headers.location).toBe("/login?social=error");
@@ -267,10 +306,11 @@ describe("GET /api/auth/google/callback", () => {
       code: 200,
       payload: { sub: "g-unv", email: "unverified@example.com", email_verified: false },
     });
-    const state = await beginLogin(app);
+    const { state, cookie } = await beginLogin(app);
     const cb = await app.inject({
       method: "GET",
       url: `/api/auth/google/callback?code=goodcode&state=${state}`,
+      headers: { cookie },
     });
     expect(cb.statusCode).toBe(302);
     expect(cb.headers.location).toBe("/login?social=unverified");
@@ -285,10 +325,11 @@ describe("GET /api/auth/google/callback", () => {
   it("redirects to error when the token exchange returns no access_token", async () => {
     const { app, db } = makeApp();
     onToken = () => ({ code: 400, payload: { error: "invalid_grant" } });
-    const state = await beginLogin(app);
+    const { state, cookie } = await beginLogin(app);
     const cb = await app.inject({
       method: "GET",
       url: `/api/auth/google/callback?code=badcode&state=${state}`,
+      headers: { cookie },
     });
     expect(cb.statusCode).toBe(302);
     expect(cb.headers.location).toBe("/login?social=error");
@@ -299,10 +340,11 @@ describe("GET /api/auth/google/callback", () => {
   it("redirects to error when userinfo is not ok", async () => {
     const { app } = makeApp();
     onUserinfo = () => ({ code: 401, payload: { error: "invalid_token" } });
-    const state = await beginLogin(app);
+    const { state, cookie } = await beginLogin(app);
     const cb = await app.inject({
       method: "GET",
       url: `/api/auth/google/callback?code=goodcode&state=${state}`,
+      headers: { cookie },
     });
     expect(cb.statusCode).toBe(302);
     expect(cb.headers.location).toBe("/login?social=error");

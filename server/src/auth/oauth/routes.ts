@@ -53,6 +53,18 @@ export function registerOAuthAuthRoutes(app: FastifyInstance, deps: OAuthAuthRou
     if (!cfg) return reply.code(501).send({ error: "google_not_configured" });
 
     const state = createLoginState("google");
+    // Bind the flow to THIS browser (defeats OAuth login-CSRF / session
+    // fixation): the callback requires this cookie to match the returned
+    // `state`, so an attacker's (code, state) pair can't be replayed into a
+    // victim's browser. SameSite=Lax so it IS sent on the top-level
+    // google->callback navigation; short-lived + path-scoped to the flow.
+    reply.setCookie("oauth_login_state", state, {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: deps.isProd,
+      path: "/api/auth",
+      maxAge: 600,
+    });
     const params = new URLSearchParams({
       client_id: cfg.clientId,
       redirect_uri: cfg.callbackUrl,
@@ -76,6 +88,16 @@ export function registerOAuthAuthRoutes(app: FastifyInstance, deps: OAuthAuthRou
     const query = request.query as { code?: string; state?: string; error?: string };
     if (query.error || !query.code) return reply.redirect(loginRedirect("error"));
     if (!query.state) return reply.redirect(loginRedirect("error"));
+
+    // Double-submit: the state must match the cookie set when THIS browser
+    // began the flow. Clear it either way (single use). Without this, the
+    // server-side single-use state alone is not bound to a browser and the
+    // flow is open to login-CSRF.
+    const cookieState = request.cookies["oauth_login_state"];
+    reply.clearCookie("oauth_login_state", { path: "/api/auth" });
+    if (!cookieState || cookieState !== query.state) {
+      return reply.redirect(loginRedirect("error"));
+    }
 
     const s = consumeLoginState(query.state);
     if (!s || s.provider !== "google") return reply.redirect(loginRedirect("error"));
