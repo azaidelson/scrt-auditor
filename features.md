@@ -15,6 +15,12 @@ more capable auditor — same repo + prompt — and surface what changed. Sketch
   prior run so the user sees what the stronger model newly caught or cleared.
 - Each re-audit produces its own signed, independently-verifiable bundle.
 
+### Improve saved-keys presentation in Settings
+Polish how saved provider API keys are shown in Settings — clearer per-provider rows
+(provider name/logo, masked `····last4`, added/updated date), obvious add/replace/remove
+actions and states (saved vs empty), inline validation/feedback, and a tidier layout
+consistent with the rest of the app. Never reveal the stored key value.
+
 ### Google Login (OAuth sign-in)
 Let users register/sign in with Google (OAuth 2.0 / OIDC) as an alternative to
 email+password. Reuse the server-side single-use state pattern from GitHub Connect for
