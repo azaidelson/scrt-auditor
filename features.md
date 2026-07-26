@@ -28,6 +28,14 @@ the callback (the session cookie is SameSite=Strict). Link a Google identity to 
 record (create on first sign-in); keep email+password working alongside it. Client
 secret injected via SecretVM `-e`, never in the compose (same canary-first discipline).
 
+### Account recovery / password-set for social-only accounts
+A user first seen via Google gets a password-less account (empty `password_hash`
+sentinel). Today there's no password-set or reset flow, and `/api/register` rejects an
+existing email — so if Google sign-in were ever unconfigured, those users couldn't log
+in. Add a "set a password" / reset flow (and a linked-accounts view in Settings using
+the existing `getOAuthIdentitiesForUser`) so social-only users aren't dependent on the
+provider staying enabled.
+
 ### Prompt example library for different code types
 Develop ready-made audit-prompt examples tailored to different kinds of codebases —
 smart contracts (reentrancy, access control, oracle/MEV), enterprise apps (authn/z,
