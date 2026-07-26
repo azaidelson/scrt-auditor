@@ -15,6 +15,14 @@ more capable auditor — same repo + prompt — and surface what changed. Sketch
   prior run so the user sees what the stronger model newly caught or cleared.
 - Each re-audit produces its own signed, independently-verifiable bundle.
 
+### Per-agent model & reasoning selection
+When a provider is chosen, let the user pick the exact model and reasoning setting for
+each agent, rather than a single hardcoded model per provider. E.g. Claude → choose the
+model (Opus/Sonnet/…) and thinking/reasoning effort per agent; same for OpenAI/Codex and
+SecretAI (model + reasoning where supported). Surface only valid model+setting combos per
+provider; record the exact per-agent model/settings in the signed manifest so the roster
+stays verifiable.
+
 ### Pre-flight check of API tokens before starting an audit
 Before an audit is enqueued, validate each selected provider's API key (pasted or
 saved) with a cheap authenticated call to that provider, so a bad/expired key fails
