@@ -15,6 +15,13 @@ more capable auditor — same repo + prompt — and surface what changed. Sketch
   prior run so the user sees what the stronger model newly caught or cleared.
 - Each re-audit produces its own signed, independently-verifiable bundle.
 
+### Generalize `secretvm-verify` to verify arbitrary bundles
+Extend the verification tooling so `secretvm-verify` (CLI + SDK) can verify any SCRT
+Auditor report bundle end-to-end on its own — signature over the canonical manifest,
+the embedded TDX quote/attestation, the report-data→pubkey binding, and the repo hash —
+not just the SecretVM-specific checks. Goal: anyone can `secretvm-verify <bundle.zip>`
+offline and get a single authentic/not-authentic verdict without our app.
+
 ### Per-agent model & reasoning selection
 When a provider is chosen, let the user pick the exact model and reasoning setting for
 each agent, rather than a single hardcoded model per provider. E.g. Claude → choose the
