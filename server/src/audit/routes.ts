@@ -4,6 +4,7 @@ import { auditRequestSchema, type ModelBackend } from "@auditor/shared";
 import type { Db } from "../db.js";
 import { makeRequireAuth, type AuthDeps } from "../auth/routes.js";
 import { getProviderKey } from "../keys/store.js";
+import { resolveCloneToken } from "./cloneToken.js";
 import type { AuditWorker, AuditEvent } from "./worker.js";
 
 export interface AuditRoutesDeps extends AuthDeps {
@@ -23,6 +24,7 @@ interface AuditRow {
   findings_json: string | null;
   pdf_path: string | null;
   bundle_path: string | null;
+  proof_path: string | null;
   error: string | null;
   created_at: string;
   finished_at: string | null;
@@ -63,11 +65,15 @@ export function registerAuditRoutes(app: FastifyInstance, deps: AuditRoutesDeps)
       .run(userId, repoUrl, firstBackend, firstBackend, prompt, "queued", createdAt);
     const id = Number(info.lastInsertRowid);
 
+    // An explicit request token wins; otherwise fall back to the user's connected
+    // GitHub token for github.com repos (see resolveCloneToken).
+    const cloneToken = resolveCloneToken(db, kek, userId, repoUrl, githubToken);
+
     worker.enqueue({
       auditId: id,
       repoUrl,
       prompt,
-      githubToken,
+      githubToken: cloneToken,
       providers: resolvedProviders,
     });
 
@@ -96,6 +102,8 @@ export function registerAuditRoutes(app: FastifyInstance, deps: AuditRoutesDeps)
       error: row.error,
       created_at: row.created_at,
       finished_at: row.finished_at,
+      hasProof: row.proof_path != null,
+      hasBundle: row.bundle_path != null,
     });
   });
 
@@ -129,6 +137,18 @@ export function registerAuditRoutes(app: FastifyInstance, deps: AuditRoutesDeps)
     reply.header("content-type", "application/zip");
     reply.header("content-disposition", `attachment; filename="audit-${id}-bundle.zip"`);
     return reply.send(createReadStream(row.bundle_path));
+  });
+
+  app.get("/api/audits/:id/proof.json", { preHandler: requireAuth }, async (request, reply) => {
+    const id = Number((request.params as { id: string }).id);
+    const row = getOwnedAudit(db, id, request.user!.userId);
+    if (!row) return reply.code(404).send({ error: "not found" });
+    if (!row.proof_path || !existsSync(row.proof_path)) {
+      return reply.code(404).send({ error: "proof not ready" });
+    }
+    reply.header("content-type", "application/json");
+    reply.header("content-disposition", `attachment; filename="audit-${id}-proof.json"`);
+    return reply.send(createReadStream(row.proof_path));
   });
 
   app.get("/api/audits/:id/log", { preHandler: requireAuth }, async (request, reply) => {

@@ -88,7 +88,18 @@ export async function cloneRepo(opts: {
     // config can't reintroduce a helper or other unsafe settings (e.g.
     // insteadOf rewrites, extraheaders). simple-git treats both of these as
     // unsafe by default, so they must be allowed here.
-    unsafe: { allowUnsafeCredentialHelper: true, allowUnsafeConfigPaths: true },
+    //
+    // allowUnsafeAskPass: we feed the per-job token to `git clone` via a
+    // GIT_ASKPASS script that we generate ourselves (see makeAskpass — mode
+    // 0700, reads the token from GIT_ASKPASS_TOKEN). simple-git's argv-parser
+    // blocks GIT_ASKPASS in the env by default (to stop attacker-injected
+    // askpass binaries); since this one is ours and required for private-repo
+    // auth, we opt in explicitly.
+    unsafe: {
+      allowUnsafeCredentialHelper: true,
+      allowUnsafeConfigPaths: true,
+      allowUnsafeAskPass: true,
+    },
   });
 
   const sizeWatch = setInterval(() => {

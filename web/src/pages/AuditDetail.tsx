@@ -8,6 +8,7 @@ import {
   auditEventsUrl,
   reportPdfUrl,
   bundleZipUrl,
+  proofJsonUrl,
   type AuditDetail as AuditDetailData,
   type AuditLogEvent,
   type Finding,
@@ -328,9 +329,16 @@ export function AuditDetail({ user, onLogout }: { user: PublicUser; onLogout: ()
                   <Button size="lg" onClick={() => window.open(reportPdfUrl(audit.id), "_blank")}>
                     Download PDF report
                   </Button>
-                  <Button size="lg" variant="secondary" onClick={() => window.open(bundleZipUrl(audit.id), "_blank")}>
-                    Download signed bundle (.zip)
-                  </Button>
+                  {audit.hasProof && (
+                    <Button size="lg" variant="secondary" onClick={() => window.open(proofJsonUrl(audit.id), "_blank")}>
+                      Download signed proof (.json)
+                    </Button>
+                  )}
+                  {audit.hasBundle && (
+                    <Button size="lg" variant="secondary" onClick={() => window.open(bundleZipUrl(audit.id), "_blank")}>
+                      Download signed bundle (.zip)
+                    </Button>
+                  )}
                 </div>
                 <p className="u-text-sm" style={{ marginTop: "1rem" }}>
                   <Link to="/verify">Verify this report →</Link>

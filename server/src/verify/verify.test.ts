@@ -3,8 +3,9 @@ import JSZip from "jszip";
 import { buildManifest } from "../sign/manifest.js";
 import { LocalSigner } from "../sign/signer.js";
 import { buildBundle, type BundleParts } from "../sign/bundle.js";
-import { publicKeyRawHex } from "../sign/ed25519.js";
-import { verifyBundle } from "./verify.js";
+import { publicKeyRawHex, generateKeyPair, signMessage } from "../sign/ed25519.js";
+import { buildProof, type BuildProofParts } from "../sign/proof.js";
+import { verifyBundle, verifyProof } from "./verify.js";
 
 const baseManifestInput = {
   auditorVersion: "0.1.0",
@@ -187,5 +188,106 @@ describe("verifyBundle", () => {
     const result = await verifyBundle(zip);
 
     expect(checkById(result, "key-binding").status).toBe("fail");
+  });
+});
+
+const basePredicate = {
+  auditorVersion: "1.0.0",
+  auditorImageDigest: "unknown",
+  expectedMeasurementRef: "unset",
+  repo: "https://github.com/x/y",
+  commit: "abc",
+  prompt: "audit",
+  model: "claude",
+  modelId: "sonnet",
+  modelEndpoint: "https://api",
+  confidentialityTier: "inference-off-tee",
+  providers: [{ backend: "claude", model: "sonnet", agentCount: 1, confidentialityTier: "inference-off-tee" }],
+  agents: [{ role: "orchestrator", modelId: "sonnet" }],
+  createdAt: "2026-07-20T00:00:00.000Z",
+} as const;
+
+function buildProofBytes(pdf: Buffer, quote = "LOCAL-DEV-NO-ATTESTATION") {
+  const { publicKeyPem, privateKeyPem } = generateKeyPair();
+  const parts: BuildProofParts = {
+    pdf,
+    predicate: { ...basePredicate },
+    publicKeyPem,
+    quote,
+    sign: (bytes) => signMessage(bytes, privateKeyPem),
+  };
+  return buildProof(parts).proofBytes;
+}
+
+describe("verifyBundle hardening", () => {
+  it("fails closed on a non-sentinel quote with a malformed pubkey", async () => {
+    const pdf = Buffer.from("%PDF a");
+    const { bytes } = buildManifest({
+      auditorVersion: "1.0.0",
+      auditorImageDigest: "unknown",
+      expectedMeasurementRef: "unset",
+      pdf,
+      repo: "r",
+      commit: "c",
+      prompt: "p",
+      model: "claude",
+      modelId: "sonnet",
+      modelEndpoint: "e",
+      providers: [{ backend: "claude", model: "sonnet", agentCount: 1, confidentialityTier: "inference-off-tee" }],
+      agents: [{ role: "orchestrator", modelId: "sonnet" }],
+      createdAt: "2026-07-20T00:00:00.000Z",
+    });
+    const zip = await buildBundle({
+      pdf,
+      manifestBytes: bytes,
+      signatureB64: "AAAA",
+      publicKeyPem: "-----BEGIN PUBLIC KEY-----\nnotbase64!!!\n-----END PUBLIC KEY-----\n",
+      quote: "REAL-LOOKING-QUOTE-0xdeadbeef",
+    });
+    const r = await verifyBundle(zip);
+    expect(r.verified).toBe(false); // crucially: did not throw
+  });
+});
+
+describe("verifyProof", () => {
+  it("with the matching PDF: signature + pdf-integrity pass, verified true (dev)", async () => {
+    const pdf = Buffer.from("%PDF hello");
+    const r = await verifyProof(buildProofBytes(pdf), pdf);
+    expect(r.checks.find((c) => c.id === "signature")!.status).toBe("pass");
+    expect(r.checks.find((c) => c.id === "pdf-integrity")!.status).toBe("pass");
+    expect(r.verified).toBe(true);
+  });
+
+  it("with a wrong PDF: pdf-integrity fails", async () => {
+    const r = await verifyProof(buildProofBytes(Buffer.from("%PDF a")), Buffer.from("%PDF b"));
+    expect(r.checks.find((c) => c.id === "pdf-integrity")!.status).toBe("fail");
+    expect(r.verified).toBe(false);
+  });
+
+  it("without a PDF: pdf-integrity skipped, verified false", async () => {
+    const r = await verifyProof(buildProofBytes(Buffer.from("%PDF a")));
+    expect(r.checks.find((c) => c.id === "pdf-integrity")!.status).toBe("skipped");
+    expect(r.verified).toBe(false);
+  });
+
+  it("malformed proof json: all-fail, no throw", async () => {
+    const r = await verifyProof(Buffer.from("garbage"));
+    expect(r.verified).toBe(false);
+    expect(r.checks.every((c) => c.status === "fail")).toBe(true);
+  });
+
+  it("fails closed on a non-sentinel quote with a malformed public key", async () => {
+    const pdf = Buffer.from("%PDF a");
+    const good = JSON.parse(buildProofBytes(pdf, "REAL-LOOKING-QUOTE-0xdeadbeef").toString("utf8"));
+    good.verificationMaterial.publicKey.pem = "-----BEGIN PUBLIC KEY-----\nnotbase64!!!\n-----END PUBLIC KEY-----\n";
+    const r = await verifyProof(Buffer.from(JSON.stringify(good)), pdf);
+    expect(r.verified).toBe(false); // and crucially: did not throw
+  });
+
+  it("populates the reconstructed manifest field", async () => {
+    const pdf = Buffer.from("%PDF a");
+    const r = await verifyProof(buildProofBytes(pdf), pdf);
+    expect(r.manifest).toBeDefined();
+    expect((r.manifest as { version?: string }).version).toBe("1");
   });
 });

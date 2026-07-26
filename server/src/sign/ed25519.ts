@@ -1,4 +1,4 @@
-import { createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } from "node:crypto";
 
 /**
  * Generates a fresh ed25519 keypair for LOCAL dev/testing, simulating the
@@ -54,4 +54,14 @@ export function publicKeyRawHex(publicKeyPem: string): string {
   const der = createPublicKey(publicKeyPem).export({ type: "spki", format: "der" });
   const raw = der.subarray(der.length - 32);
   return raw.toString("hex");
+}
+
+/**
+ * Lowercase hex SHA-256 of the SubjectPublicKeyInfo DER — the SVP `keyid`.
+ * Distinct from `publicKeyRawHex` (the trailing 32 raw key bytes used for the
+ * quote report_data comparison).
+ */
+export function publicKeyIdHex(publicKeyPem: string): string {
+  const der = createPublicKey(publicKeyPem).export({ type: "spki", format: "der" });
+  return createHash("sha256").update(der).digest("hex");
 }

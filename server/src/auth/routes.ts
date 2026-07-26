@@ -23,7 +23,7 @@ export interface AuthDeps {
   isProd: boolean;
 }
 
-function setSessionCookie(reply: FastifyReply, token: string, isProd: boolean) {
+export function setSessionCookie(reply: FastifyReply, token: string, isProd: boolean) {
   reply.setCookie(COOKIE, token, {
     httpOnly: true,
     sameSite: "strict",

@@ -4,6 +4,31 @@ export interface PublicUser {
   createdAt: string;
 }
 
+/**
+ * Error thrown for any non-ok HTTP response. `message` remains the human text
+ * (the server's `error` field when present, else a generic string) so existing
+ * callers that read `(err as Error).message` keep working. New callers can
+ * branch on `.status` / `.code` for structured handling.
+ */
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+/** Builds an ApiError from a non-ok Response, reading the JSON `error` code when present. */
+async function apiErrorFrom(res: Response): Promise<ApiError> {
+  const data = (await res.json().catch(() => ({}))) as { error?: unknown };
+  const code = typeof data.error === "string" ? data.error : undefined;
+  return new ApiError(code ?? `request failed (${res.status})`, res.status, code);
+}
+
 async function post(path: string, body: unknown): Promise<Response> {
   return request("POST", path, body);
 }
@@ -19,8 +44,7 @@ async function request(method: string, path: string, body?: unknown): Promise<Re
 
 async function asUserOrThrow(res: Response): Promise<PublicUser> {
   if (!res.ok) {
-    const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `request failed (${res.status})`);
+    throw await apiErrorFrom(res);
   }
   return (await res.json()) as PublicUser;
 }
@@ -37,10 +61,29 @@ export async function logout(): Promise<void> {
   await post("/api/logout", {});
 }
 
+/**
+ * Reports which social sign-in providers are configured on this deployment, so
+ * the login/register pages know whether to render the "Continue with Google"
+ * control. Resolves to `{ google: false }` on any failure so a hiccup on this
+ * endpoint never blocks the normal email/password form. Starting the flow
+ * itself is a full-page navigation (window.location = "/api/auth/google"),
+ * not a fetch, so there is no `google()` helper here.
+ */
+export async function authProviders(): Promise<{ google: boolean }> {
+  try {
+    const res = await fetch("/api/auth/providers", { credentials: "include" });
+    if (!res.ok) return { google: false };
+    const data = (await res.json()) as { google?: unknown };
+    return { google: data.google === true };
+  } catch {
+    return { google: false };
+  }
+}
+
 export async function me(): Promise<PublicUser | null> {
   const res = await fetch("/api/me", { credentials: "include" });
   if (res.status === 401) return null;
-  if (!res.ok) throw new Error(`request failed (${res.status})`);
+  if (!res.ok) throw await apiErrorFrom(res);
   return (await res.json()) as PublicUser;
 }
 
@@ -69,8 +112,22 @@ export async function verifyBundle(file: File | Blob): Promise<VerifyResult> {
     body: file,
   });
   if (!res.ok) {
-    const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `request failed (${res.status})`);
+    throw await apiErrorFrom(res);
+  }
+  return (await res.json()) as VerifyResult;
+}
+
+/**
+ * Verifies a self-contained proof.json via the PUBLIC /api/verify endpoint,
+ * optionally with the report.pdf so pdf-integrity can pass. Sent as multipart.
+ */
+export async function verifyProof(proof: File | Blob, pdf?: File | Blob): Promise<VerifyResult> {
+  const form = new FormData();
+  form.append("proof", proof, "proof.json");
+  if (pdf) form.append("pdf", pdf, "report.pdf");
+  const res = await fetch("/api/verify", { method: "POST", body: form });
+  if (!res.ok) {
+    throw await apiErrorFrom(res);
   }
   return (await res.json()) as VerifyResult;
 }
@@ -93,6 +150,8 @@ export interface AuditSummary {
 export interface AuditDetail extends AuditSummary {
   commitHash?: string;
   error?: string;
+  hasProof?: boolean;
+  hasBundle?: boolean;
 }
 
 export interface Finding {
@@ -117,6 +176,8 @@ interface AuditSummaryRow {
 interface AuditDetailRow extends AuditSummaryRow {
   commit_hash?: string | null;
   error?: string | null;
+  hasProof?: boolean;
+  hasBundle?: boolean;
 }
 
 function toAuditSummary(row: AuditSummaryRow): AuditSummary {
@@ -135,13 +196,14 @@ function toAuditDetail(row: AuditDetailRow): AuditDetail {
     ...toAuditSummary(row),
     commitHash: row.commit_hash ?? undefined,
     error: row.error ?? undefined,
+    hasProof: row.hasProof ?? false,
+    hasBundle: row.hasBundle ?? false,
   };
 }
 
 async function getJsonOrThrow<T>(res: Response): Promise<T> {
   if (!res.ok) {
-    const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error ?? `request failed (${res.status})`);
+    throw await apiErrorFrom(res);
   }
   return (await res.json()) as T;
 }
@@ -190,6 +252,10 @@ export function bundleZipUrl(id: number): string {
   return `/api/audits/${id}/bundle.zip`;
 }
 
+export function proofJsonUrl(id: number): string {
+  return `/api/audits/${id}/proof.json`;
+}
+
 export async function cancelAudit(id: number): Promise<{ status: string }> {
   const res = await post(`/api/audits/${id}/cancel`, {});
   return getJsonOrThrow(res);
@@ -230,4 +296,41 @@ export async function saveKey(backend: string, apiKey: string): Promise<{ backen
 export async function deleteKey(backend: string): Promise<{ ok: true }> {
   const res = await request("DELETE", `/api/keys/${backend}`);
   return getJsonOrThrow(res);
+}
+
+// ---------------------------------------------------------------------------
+// GitHub Connect (OAuth)
+// ---------------------------------------------------------------------------
+
+export interface GithubStatus {
+  configured: boolean;
+  connected: boolean;
+  login?: string;
+  scope?: string;
+  connectedAt?: string;
+}
+
+export interface GithubRepo {
+  fullName: string;
+  private: boolean;
+  cloneUrl: string;
+  defaultBranch: string;
+  updatedAt: string;
+}
+
+export async function githubStatus(): Promise<GithubStatus> {
+  const res = await fetch("/api/github/status", { credentials: "include" });
+  return getJsonOrThrow<GithubStatus>(res);
+}
+
+/** Throws an ApiError on failure — callers branch on `.code`
+ * (github_not_connected | github_reauth_required | github_unavailable). */
+export async function githubRepos(): Promise<{ repos: GithubRepo[]; truncated: boolean }> {
+  const res = await fetch("/api/github/repos", { credentials: "include" });
+  return getJsonOrThrow<{ repos: GithubRepo[]; truncated: boolean }>(res);
+}
+
+export async function disconnectGithub(): Promise<void> {
+  const res = await request("DELETE", "/api/github");
+  await getJsonOrThrow<{ ok: true }>(res);
 }

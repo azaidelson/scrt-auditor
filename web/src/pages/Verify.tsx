@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { FormEvent } from "react";
 import { Link } from "react-router-dom";
-import { verifyBundle, type VerifyResult } from "../api.js";
+import { verifyBundle, verifyProof, type VerifyResult } from "../api.js";
 import { Card } from "../ui/Card.js";
 import { Button } from "../ui/Button.js";
 import { CheckCircleIcon, XCircleIcon, MinusCircleIcon, UploadIcon, ShieldIcon } from "../ui/icons.js";
@@ -20,6 +20,7 @@ const STATUS_ARIA_LABEL: Record<string, string> = {
 
 export function Verify() {
   const [file, setFile] = useState<File | null>(null);
+  const [pdfFile, setPdfFile] = useState<File | null>(null);
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<VerifyResult | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -31,7 +32,13 @@ export function Verify() {
     setError(null);
     setResult(null);
     try {
-      setResult(await verifyBundle(file));
+      // A .zip is a legacy proof bundle; anything else is a proof.json, which is
+      // verified together with the (optional) report.pdf.
+      if (file.name.toLowerCase().endsWith(".zip")) {
+        setResult(await verifyBundle(file));
+      } else {
+        setResult(await verifyProof(file, pdfFile ?? undefined));
+      }
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -47,10 +54,10 @@ export function Verify() {
           <strong>SCRT Auditor</strong>
         </div>
 
-        <h2>Verify a report bundle</h2>
+        <h2>Verify a report</h2>
         <p>
-          Upload a downloaded proof bundle (.zip) to independently verify its signature, integrity, and
-          attestation — no account required.
+          Upload a downloaded proof (proof.json), optionally with its report.pdf, to independently verify the
+          signature, integrity, and attestation — no account required. A legacy proof bundle (.zip) also works.
         </p>
 
         <form onSubmit={submit} className="u-stack">
@@ -65,11 +72,30 @@ export function Verify() {
             }}
           >
             <UploadIcon />
-            <span>{file ? file.name : "Choose a bundle .zip file…"}</span>
+            <span>{file ? file.name : "Choose a proof.json (or legacy .zip)…"}</span>
             <input
               type="file"
-              accept=".zip"
+              accept=".json,.zip"
               onChange={(e) => setFile(e.target.files?.[0] ?? null)}
+              className="u-visually-hidden"
+            />
+          </label>
+          <label
+            className="u-row"
+            style={{
+              border: "1px dashed var(--border-strong)",
+              borderRadius: "var(--radius-md)",
+              padding: "1rem",
+              cursor: "pointer",
+              color: "var(--fg-muted)",
+            }}
+          >
+            <UploadIcon />
+            <span>{pdfFile ? pdfFile.name : "Choose report.pdf (optional — needed to verify PDF integrity)…"}</span>
+            <input
+              type="file"
+              accept=".pdf"
+              onChange={(e) => setPdfFile(e.target.files?.[0] ?? null)}
               className="u-visually-hidden"
             />
           </label>

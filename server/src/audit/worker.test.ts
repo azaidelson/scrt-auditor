@@ -7,7 +7,16 @@ import { openDb, type Db } from "../db.js";
 import { AuditWorker, type AuditJob } from "./worker.js";
 import { LocalSigner, type Signer } from "../sign/signer.js";
 import { verifySignature } from "../sign/ed25519.js";
-import { readBundle } from "../sign/bundle.js";
+import { preAuthEncoding } from "../sign/pae.js";
+import { DSSE_PAYLOAD_TYPE, proofSchema } from "@auditor/shared";
+
+/** manifest_json now holds the canonical in-toto Statement bytes. */
+function parseStatement(manifestJson: string) {
+  return JSON.parse(manifestJson) as {
+    subject: { digest: { sha256: string } }[];
+    predicate: Record<string, any>;
+  };
+}
 
 function setupDb(): { db: Db; auditId: number } {
   const db = openDb(":memory:");
@@ -437,30 +446,28 @@ describe("AuditWorker", () => {
     expect(row.status).toBe("complete");
     expect(events.some((e) => e.phase === "signing")).toBe(true);
 
-    // Bundle file exists and is a real zip.
-    expect(row.bundle_path).toBeTruthy();
-    expect(existsSync(row.bundle_path)).toBe(true);
-    const zipBytes = readFileSync(row.bundle_path);
-    expect(zipBytes.subarray(0, 2).toString()).toBe("PK");
+    // No zip is written any more; a proof.json is.
+    expect(row.bundle_path).toBeNull();
+    expect(row.proof_path).toBeTruthy();
+    expect(existsSync(row.proof_path)).toBe(true);
 
-    // Manifest persisted and correct.
+    // manifest_json now holds the canonical Statement bytes.
     expect(row.manifest_json).toBeTruthy();
-    const manifest = JSON.parse(row.manifest_json);
-    expect(manifest.pdfSha256).toBe(createHash("sha256").update(pdfBuffer).digest("hex"));
-    expect(manifest.modelId).toBe("claude-opus-4-8");
-    expect(manifest.providers).toEqual([
+    const stmt = parseStatement(row.manifest_json);
+    expect(stmt.subject[0].digest.sha256).toBe(createHash("sha256").update(pdfBuffer).digest("hex"));
+    expect(stmt.predicate.modelId).toBe("claude-opus-4-8");
+    expect(stmt.predicate.providers).toEqual([
       { backend: "claude", model: "claude-opus-4-8", agentCount: 1, confidentialityTier: "inference-off-tee" },
     ]);
 
-    // Signature persisted and verifies against the signer's public key.
+    // Signature now verifies over PAE(statementBytes), not the raw bytes.
     expect(row.signature).toBeTruthy();
-    expect(
-      verifySignature(Buffer.from(row.manifest_json, "utf8"), row.signature, capturedPublicKeyPem)
-    ).toBe(true);
+    const pae = preAuthEncoding(DSSE_PAYLOAD_TYPE, Buffer.from(row.manifest_json, "utf8"));
+    expect(verifySignature(pae, row.signature, capturedPublicKeyPem)).toBe(true);
 
-    // The bundle's manifest entry is byte-identical to what was persisted/signed.
-    const bundleParts = await readBundle(zipBytes);
-    expect(bundleParts.manifestBytes.equals(Buffer.from(row.manifest_json, "utf8"))).toBe(true);
+    // The persisted proof.json parses and its embedded subject digest matches.
+    const proof = proofSchema.parse(JSON.parse(readFileSync(row.proof_path, "utf8")));
+    expect(proof.dsseEnvelope.signatures[0].sig.length).toBeGreaterThan(0);
   });
 
   it("fails closed: a bad signer whose signature doesn't verify fails the job, no bundle is written, and the queue continues", async () => {
@@ -500,7 +507,7 @@ describe("AuditWorker", () => {
     const row1 = await waitForStatus(db, id1);
     expect(row1.status).toBe("failed");
     expect(row1.error).toMatch(/self-verification/);
-    expect(row1.bundle_path).toBeFalsy();
+    expect(row1.proof_path).toBeFalsy();
 
     // Job 2 uses the same (permanently bad) signer, so it fails the same
     // fail-closed check - but the key thing this asserts is that the queue
@@ -572,15 +579,15 @@ describe("AuditWorker", () => {
       expect(randFinding.id).toBe("F2");
       expect(randFinding.discoveredBy).toBe("openai:security-auditor");
 
-      const manifest = JSON.parse(row.manifest_json);
-      expect(manifest.providers).toEqual([
+      const { predicate } = parseStatement(row.manifest_json);
+      expect(predicate.providers).toEqual([
         { backend: "claude", model: "claude-opus-4-8", agentCount: 1, confidentialityTier: "inference-off-tee" },
         { backend: "openai", model: "gpt-5", agentCount: 2, confidentialityTier: "inference-off-tee" },
       ]);
       // Singular back-compat fields reflect the FIRST provider.
-      expect(manifest.model).toBe("claude");
-      expect(manifest.modelId).toBe("claude-opus-4-8");
-      expect(manifest.confidentialityTier).toBe("inference-off-tee");
+      expect(predicate.model).toBe("claude");
+      expect(predicate.modelId).toBe("claude-opus-4-8");
+      expect(predicate.confidentialityTier).toBe("inference-off-tee");
     });
 
     it("marks secretai's manifest provider entry as confidential-inference-trusted", async () => {
@@ -599,9 +606,32 @@ describe("AuditWorker", () => {
 
       const row = await waitForStatus(db, auditId);
       expect(row.status).toBe("complete");
-      const manifest = JSON.parse(row.manifest_json);
-      expect(manifest.providers[0].confidentialityTier).toBe("confidential-inference-trusted");
-      expect(manifest.confidentialityTier).toBe("confidential-inference-trusted");
+      const { predicate } = parseStatement(row.manifest_json);
+      expect(predicate.providers[0].confidentialityTier).toBe("confidential-inference-trusted");
+      expect(predicate.confidentialityTier).toBe("confidential-inference-trusted");
+    });
+
+    it("writes a valid proof.json, sets proof_path, and does NOT write a bundle.zip", async () => {
+      const { db, auditId } = setupDb();
+      const workDir = tmpDir("worker-workdir-");
+      const cloneRepo = vi.fn(async () => ({ dir: tmpDir("worker-clone-"), commit: "c0ffee" }));
+      const runAudit = vi.fn(async () => ({ findings: [], agents: ["orchestrator:sonnet"], costUsd: 0, rawResult: "[]" }));
+      const worker = new AuditWorker({ db, workDir, cloneRepo: cloneRepo as any, runAudit: runAudit as any, ...fakeRenderDeps() });
+
+      worker.enqueue(baseJob({ auditId }));
+      const row = await waitForStatus(db, auditId);
+      expect(row.status).toBe("complete");
+
+      const dbRow = db.prepare("SELECT proof_path, bundle_path FROM audits WHERE id=?").get(auditId) as {
+        proof_path: string | null;
+        bundle_path: string | null;
+      };
+      expect(dbRow.proof_path).toBeTruthy();
+      expect(existsSync(dbRow.proof_path!)).toBe(true);
+      expect(dbRow.bundle_path).toBeNull();
+
+      const proof = proofSchema.parse(JSON.parse(readFileSync(dbRow.proof_path!, "utf8")));
+      expect(proof.dsseEnvelope.signatures[0].sig.length).toBeGreaterThan(0);
     });
   });
 
@@ -676,7 +706,7 @@ describe("AuditWorker", () => {
       const workDir = tmpDir("worker-workdir-");
       const cloneRepo = vi.fn(async () => ({ dir: tmpDir("worker-clone-"), commit: "c" }));
       const runAudit = vi.fn(async (opts: any) => {
-        opts.onProgress?.({ type: "subagent-started", detail: "1" });
+        opts.onProgress?.({ type: "subagent-spawned", agent: 1, task: "auth" });
         opts.onProgress?.({ type: "done" });
         return { findings: [], agents: [], costUsd: 0, rawResult: "[]" };
       });

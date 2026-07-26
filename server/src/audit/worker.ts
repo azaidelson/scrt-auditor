@@ -5,13 +5,15 @@ import { AUDITOR_VERSION, type ModelBackend, type Finding } from "@auditor/share
 import type { Db } from "../db.js";
 import type { Backend } from "./shim.js";
 import { cloneRepo as defaultCloneRepo } from "./clone.js";
-import { runAudit as defaultRunAudit } from "./engine.js";
+import { runAudit as defaultRunAudit, type EngineProgress } from "./engine.js";
 import { renderReportHtml as defaultRenderReportHtml, type ReportData } from "../report/template.js";
 import { renderPdf as defaultRenderPdf } from "../report/pdf.js";
 import { buildManifest } from "../sign/manifest.js";
 import { makeSigner, type Signer } from "../sign/signer.js";
 import { verifySignature } from "../sign/ed25519.js";
-import { buildBundle } from "../sign/bundle.js";
+import { buildProof, buildStatement, readProof } from "../sign/proof.js";
+import { preAuthEncoding } from "../sign/pae.js";
+import { DSSE_PAYLOAD_TYPE } from "@auditor/shared";
 
 /** A single provider pass to run as part of an audit job. */
 export interface ProviderJob {
@@ -119,6 +121,37 @@ function mapAgents(agents: string[], fallbackModelId: string): { role: string; m
     if (idx === -1) return { role: entry, modelId: fallbackModelId };
     return { role: entry.slice(0, idx), modelId: entry.slice(idx + 1) };
   });
+}
+
+/**
+ * Turns a structured engine progress event into the `{phase, message}` pair
+ * written to audit_events. Subagent activity is prefixed with the agent's
+ * ordinal so interleaved output from concurrent auditors stays attributable.
+ */
+export function formatEngineProgress(ev: EngineProgress): { phase: string; message: string } {
+  switch (ev.type) {
+    case "subagent-spawned":
+      return { phase: "agent-spawned", message: `Subagent ${ev.agent} started: ${ev.task}` };
+    case "subagent-tool":
+      return {
+        phase: "agent-tool",
+        message: `[${ev.agent}] ${ev.tool}${ev.target ? ` ${ev.target}` : ""}`,
+      };
+    case "orchestrator-tool":
+      return {
+        phase: "agent-tool",
+        message: `Orchestrator ${ev.tool}${ev.target ? ` ${ev.target}` : ""}`,
+      };
+    case "subagent-finished":
+      return { phase: "agent-done", message: `Subagent ${ev.agent} finished` };
+    case "reconciling":
+      return {
+        phase: "agent",
+        message: `Reconciling output from ${ev.agents} subagent${ev.agents === 1 ? "" : "s"}`,
+      };
+    case "done":
+      return { phase: "agent", message: "Pass complete" };
+  }
 }
 
 export class AuditWorker {
@@ -275,15 +308,8 @@ export class AuditWorker {
             agentCount: provider.agentCount,
             signal: controller.signal,
             onProgress: (ev) => {
-              const message =
-                ev.type === "subagent-started"
-                  ? "Subagent started"
-                  : ev.type === "subagent-finished"
-                    ? "Subagent finished"
-                    : ev.type === "reconciling"
-                      ? "Reconciling subagent output"
-                      : "Pass complete"; // ev.type === "done"
-              this.logEvent(job.auditId, "agent", message);
+              const { phase, message } = formatEngineProgress(ev);
+              this.logEvent(job.auditId, phase, message);
             },
           });
           for (const finding of result.findings) {
@@ -348,7 +374,7 @@ export class AuditWorker {
         confidentialityTier: confidentialityTierFor(p.backend),
       }));
 
-      const { bytes } = buildManifest({
+      const { manifest } = buildManifest({
         auditorVersion: AUDITOR_VERSION,
         auditorImageDigest: process.env.AUDITOR_IMAGE_DIGEST ?? "unknown",
         expectedMeasurementRef: process.env.EXPECTED_MEASUREMENT_REF ?? "unset",
@@ -364,23 +390,42 @@ export class AuditWorker {
         createdAt,
       });
 
-      const { signatureB64, publicKeyPem, quote } = await this.signer.sign(bytes);
+      // Predicate = manifest minus the two fields that move: `version` (now the
+      // media/predicate type suffix) and `pdfSha256` (now the subject digest).
+      const { version: _v, pdfSha256: _p, ...predicate } = manifest;
 
-      // Fail-closed: a bundle is never delivered unless its signature
-      // verifies over the EXACT manifest bytes we're about to ship.
-      if (!verifySignature(bytes, signatureB64, publicKeyPem)) {
+      // Build the statement via the SHARED helper — the same one buildProof
+      // uses — so the bytes signed here are byte-identical to those embedded.
+      const { statementBytes } = buildStatement(pdf, predicate);
+      const paeBytes = preAuthEncoding(DSSE_PAYLOAD_TYPE, statementBytes);
+      const { signatureB64, publicKeyPem, quote } = await this.signer.sign(paeBytes);
+
+      const { proofBytes } = buildProof({
+        pdf,
+        predicate,
+        publicKeyPem,
+        quote,
+        sign: () => signatureB64,
+      });
+
+      // Fail-closed over the ACTUAL shipped artifact: re-read the built proof,
+      // recompute PAE from its embedded payload, and verify. This catches any
+      // drift between what we signed and what buildProof embedded (not just the
+      // signer echoing our own bytes back).
+      const shipped = readProof(proofBytes);
+      const shippedPae = preAuthEncoding(DSSE_PAYLOAD_TYPE, shipped.statementBytes);
+      if (!verifySignature(shippedPae, shipped.signatureB64, shipped.publicKeyPem)) {
         throw new Error("signature self-verification failed");
       }
 
-      const zip = await buildBundle({ pdf, manifestBytes: bytes, signatureB64, publicKeyPem, quote });
-      const bundlesDir = join(this.workDir, "bundles");
-      mkdirSync(bundlesDir, { recursive: true });
-      const bundlePath = join(bundlesDir, `audit-${job.auditId}.zip`);
-      writeFileSync(bundlePath, zip);
+      const proofsDir = join(this.workDir, "proofs");
+      mkdirSync(proofsDir, { recursive: true });
+      const proofPath = join(proofsDir, `audit-${job.auditId}.json`);
+      writeFileSync(proofPath, proofBytes);
 
       this.db
-        .prepare("UPDATE audits SET manifest_json=?, signature=?, bundle_path=? WHERE id=?")
-        .run(bytes.toString("utf8"), signatureB64, bundlePath, job.auditId);
+        .prepare("UPDATE audits SET manifest_json=?, signature=?, proof_path=? WHERE id=?")
+        .run(statementBytes.toString("utf8"), signatureB64, proofPath, job.auditId);
 
       this.db
         .prepare(
