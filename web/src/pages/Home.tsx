@@ -16,7 +16,7 @@ const MANIFEST_LINES: Array<{ k: string; v: string; accent?: boolean }> = [
 
 const VERIFY_CHECKS = ["signature valid", "attestation genuine", "repo hash matches"];
 
-const FACTS = ["Intel TDX enclave", "ed25519-signed", "bring-your-own-key", "Claude · GPT · gpt-oss"];
+const FACTS = ["Intel TDX enclave", "your models & keys", "your custom prompt", "ed25519-signed bundle"];
 
 const BUNDLE = [
   { name: "report.pdf", note: "human-readable findings" },
@@ -27,7 +27,7 @@ const BUNDLE = [
 ];
 
 const STEPS = [
-  { n: "01", t: "Submit", d: "Repo + models + your API keys + prompt." },
+  { n: "01", t: "Submit", d: "Your repo, your models & keys, your audit prompt." },
   { n: "02", t: "Audit in the enclave", d: "Read-only agents review the code. Nothing leaves." },
   { n: "03", t: "Sign", d: "Findings sealed with the TEE's attested key." },
   { n: "04", t: "Verify", d: "Anyone checks the bundle offline." },
@@ -63,14 +63,15 @@ export function Home() {
               tee://intel-tdx · attestation live
             </div>
             <h1 className="ui-home-title">
-              Security audits you <span className="ui-home-title__mark">verify</span>,
+              You have to review your code with AI.
               <br />
-              not audits you trust.
+              SCRT Auditor lets you <span className="ui-home-title__mark">prove</span> you did.
             </h1>
             <p className="ui-home-sub">
-              SCRT Auditor reviews your code with AI agents inside a confidential VM and signs the
-              result with a key that provably never left the enclave. The report proves where it ran
-              and what it saw — checkable by anyone, long after the machine is gone.
+              You bring the AI agents — your own models, your API keys, and the audit prompt you
+              write. SCRT Auditor runs them over your code inside a confidential VM and signs the
+              result with a key that provably never left the enclave, so anyone can verify what ran,
+              on which models, and what it found — long after the machine is gone.
             </p>
             <div className="ui-home-cta">
               <Link to="/register" className="ui-btn ui-btn--primary ui-btn--lg">

@@ -15,6 +15,14 @@ more capable auditor — same repo + prompt — and surface what changed. Sketch
   prior run so the user sees what the stronger model newly caught or cleared.
 - Each re-audit produces its own signed, independently-verifiable bundle.
 
+### Prompt example library for different code types
+Develop ready-made audit-prompt examples tailored to different kinds of codebases —
+smart contracts (reentrancy, access control, oracle/MEV), enterprise apps (authn/z,
+injection, secrets handling, dependency risk), web frontends, infra/IaC, etc. Surface
+them in the New-audit form as pick-and-edit starting points so users get a strong,
+domain-appropriate prompt instead of a blank box. Keep them editable (the prompt is
+still the user's own).
+
 ### Generalize `secretvm-verify` to verify arbitrary bundles
 Extend the verification tooling so `secretvm-verify` (CLI + SDK) can verify any SCRT
 Auditor report bundle end-to-end on its own — signature over the canonical manifest,
