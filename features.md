@@ -15,6 +15,13 @@ more capable auditor — same repo + prompt — and surface what changed. Sketch
   prior run so the user sees what the stronger model newly caught or cleared.
 - Each re-audit produces its own signed, independently-verifiable bundle.
 
+### Google Login (OAuth sign-in)
+Let users register/sign in with Google (OAuth 2.0 / OIDC) as an alternative to
+email+password. Reuse the server-side single-use state pattern from GitHub Connect for
+the callback (the session cookie is SameSite=Strict). Link a Google identity to a user
+record (create on first sign-in); keep email+password working alongside it. Client
+secret injected via SecretVM `-e`, never in the compose (same canary-first discipline).
+
 ### Prompt example library for different code types
 Develop ready-made audit-prompt examples tailored to different kinds of codebases —
 smart contracts (reentrancy, access control, oracle/MEV), enterprise apps (authn/z,
