@@ -9,6 +9,7 @@ import { registerAuditRoutes } from "./audit/routes.js";
 import { registerVerifyRoutes } from "./verify/routes.js";
 import { registerKeyRoutes } from "./keys/routes.js";
 import { registerGithubRoutes } from "./github/routes.js";
+import { registerOAuthAuthRoutes } from "./auth/oauth/routes.js";
 import { getOrCreateKek } from "./keys/crypto.js";
 import type { AuditWorker } from "./audit/worker.js";
 
@@ -26,6 +27,7 @@ export function buildApp(opts: BuildAppOpts): FastifyInstance {
 
   app.get("/api/health", async () => ({ status: "ok" }));
   registerAuthRoutes(app, { db: opts.db, jwtSecret: opts.jwtSecret, isProd: opts.isProd });
+  registerOAuthAuthRoutes(app, { db: opts.db, jwtSecret: opts.jwtSecret, isProd: opts.isProd });
   registerVerifyRoutes(app);
 
   const kek = getOrCreateKek(opts.db);
