@@ -446,7 +446,7 @@ describe("audit routes", () => {
     expect(res.json()).toEqual({ error: "report not ready" });
   });
 
-  it("GET /api/audits/:id/bundle.zip streams the bundle for the owner once the job completes, 404s for a non-owner", async () => {
+  it("GET /api/audits/:id/proof.json streams the proof for the owner once the job completes, 404s for a non-owner; detail exposes hasProof/hasBundle", async () => {
     const { app } = makeApp();
     const cookieA = await registerUser(app, "a@example.com");
     const cookieB = await registerUser(app, "b@example.com");
@@ -460,19 +460,23 @@ describe("audit routes", () => {
 
     await waitForStatus(app, cookieA, id);
 
+    // Detail reports the proof artifact exists (new audits produce proof.json, not a zip).
+    const detail = await app.inject({ method: "GET", url: `/api/audits/${id}`, headers: { cookie: cookieA } });
+    expect(detail.json()).toMatchObject({ hasProof: true, hasBundle: false });
+
     const ownerRes = await app.inject({
       method: "GET",
-      url: `/api/audits/${id}/bundle.zip`,
+      url: `/api/audits/${id}/proof.json`,
       headers: { cookie: cookieA },
     });
     expect(ownerRes.statusCode).toBe(200);
-    expect(ownerRes.headers["content-type"]).toBe("application/zip");
-    expect(ownerRes.headers["content-disposition"]).toContain(`attachment; filename="audit-${id}-bundle.zip"`);
-    expect(ownerRes.rawPayload.subarray(0, 2).toString()).toBe("PK");
+    expect(ownerRes.headers["content-type"]).toContain("application/json");
+    expect(ownerRes.headers["content-disposition"]).toContain(`attachment; filename="audit-${id}-proof.json"`);
+    expect(ownerRes.rawPayload[0]).toBe(0x7b); // '{'
 
     const nonOwnerRes = await app.inject({
       method: "GET",
-      url: `/api/audits/${id}/bundle.zip`,
+      url: `/api/audits/${id}/proof.json`,
       headers: { cookie: cookieB },
     });
     expect(nonOwnerRes.statusCode).toBe(404);

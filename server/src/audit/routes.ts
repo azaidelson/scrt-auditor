@@ -24,6 +24,7 @@ interface AuditRow {
   findings_json: string | null;
   pdf_path: string | null;
   bundle_path: string | null;
+  proof_path: string | null;
   error: string | null;
   created_at: string;
   finished_at: string | null;
@@ -101,6 +102,8 @@ export function registerAuditRoutes(app: FastifyInstance, deps: AuditRoutesDeps)
       error: row.error,
       created_at: row.created_at,
       finished_at: row.finished_at,
+      hasProof: row.proof_path != null,
+      hasBundle: row.bundle_path != null,
     });
   });
 
@@ -134,6 +137,18 @@ export function registerAuditRoutes(app: FastifyInstance, deps: AuditRoutesDeps)
     reply.header("content-type", "application/zip");
     reply.header("content-disposition", `attachment; filename="audit-${id}-bundle.zip"`);
     return reply.send(createReadStream(row.bundle_path));
+  });
+
+  app.get("/api/audits/:id/proof.json", { preHandler: requireAuth }, async (request, reply) => {
+    const id = Number((request.params as { id: string }).id);
+    const row = getOwnedAudit(db, id, request.user!.userId);
+    if (!row) return reply.code(404).send({ error: "not found" });
+    if (!row.proof_path || !existsSync(row.proof_path)) {
+      return reply.code(404).send({ error: "proof not ready" });
+    }
+    reply.header("content-type", "application/json");
+    reply.header("content-disposition", `attachment; filename="audit-${id}-proof.json"`);
+    return reply.send(createReadStream(row.proof_path));
   });
 
   app.get("/api/audits/:id/log", { preHandler: requireAuth }, async (request, reply) => {
