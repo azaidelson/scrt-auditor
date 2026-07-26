@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import multipart from "@fastify/multipart";
 import { verifyBundle, verifyProof } from "./verify.js";
+import { stripLeadingWhitespace } from "../sign/proof.js";
 
 const BODY_LIMIT_BYTES = 25 * 1024 * 1024;
 const FILE_SIZE_BYTES = 25 * 1024 * 1024;
@@ -8,13 +9,15 @@ const FILE_SIZE_BYTES = 25 * 1024 * 1024;
 const bufferParser = (_req: unknown, body: Buffer, done: (err: Error | null, body?: Buffer) => void) =>
   done(null, body);
 
-/** Dispatches a raw buffer body by its first byte: a zip vs a proof.json. */
+/** Dispatches a raw buffer body: a zip (PK magic at byte 0), else a proof.json
+ * ('{' after any leading BOM/whitespace). readProof re-strips before parsing. */
 async function verifyBuffer(body: Buffer) {
   if (body.length >= 4 && body[0] === 0x50 && body[1] === 0x4b && body[2] === 0x03 && body[3] === 0x04) {
     return { ok: true as const, result: await verifyBundle(body) };
   }
-  if (body.length >= 1 && body[0] === 0x7b /* '{' */) {
-    return { ok: true as const, result: await verifyProof(body) };
+  const trimmed = stripLeadingWhitespace(body);
+  if (trimmed.length >= 1 && trimmed[0] === 0x7b /* '{' */) {
+    return { ok: true as const, result: await verifyProof(trimmed) };
   }
   return { ok: false as const };
 }

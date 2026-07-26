@@ -1,5 +1,30 @@
 import { describe, it, expect } from "vitest";
-import { parseFindings, runAudit, type EngineProgress } from "./engine.js";
+import { parseFindings, runAudit, describeToolTarget, type EngineProgress } from "./engine.js";
+
+describe("describeToolTarget", () => {
+  it("shows a repo-relative path for files inside the repo dir", () => {
+    expect(describeToolTarget("Read", { file_path: "/tmp/clone-ab/server/src/x.ts" }, "/tmp/clone-ab")).toBe(
+      "server/src/x.ts",
+    );
+  });
+
+  it("does NOT mis-relativize a sibling dir sharing a string prefix", () => {
+    // "/tmp/clone-abc/x" must not be treated as inside "/tmp/clone-ab".
+    expect(describeToolTarget("Read", { file_path: "/tmp/clone-abc/x.ts" }, "/tmp/clone-ab")).toBe(
+      "/tmp/clone-abc/x.ts",
+    );
+  });
+
+  it("renders the repo dir itself as '.'", () => {
+    expect(describeToolTarget("Read", { file_path: "/tmp/clone-ab" }, "/tmp/clone-ab")).toBe(".");
+  });
+
+  it("describes a Grep with pattern and repo-relative path", () => {
+    expect(
+      describeToolTarget("Grep", { pattern: "jwt.verify", path: "/tmp/clone-ab/server/src" }, "/tmp/clone-ab"),
+    ).toBe('"jwt.verify" in server/src');
+  });
+});
 
 describe("parseFindings", () => {
   it("parses a clean JSON array into valid Findings with generated ids + discoveredBy", () => {

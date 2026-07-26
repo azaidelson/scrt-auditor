@@ -178,6 +178,21 @@ describe("POST /api/verify", () => {
     expect(res.json().verified).toBe(false); // no PDF supplied
   });
 
+  it("tolerates a proof.json with a leading BOM + whitespace (routes to verifyProof, not 400)", async () => {
+    const app = makeApp();
+    const proof = makeProofBytes(Buffer.from("%PDF a"));
+    const withBom = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("\n  "), proof]);
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/verify",
+      headers: { "content-type": "application/octet-stream" },
+      payload: withBom,
+    });
+    expect(res.statusCode).toBe(200);
+    // Signature still verifies (outer whitespace/BOM isn't signed).
+    expect(res.json().checks.find((c: { id: string }) => c.id === "signature").status).toBe("pass");
+  });
+
   it("multipart proof + pdf → full verify, verified true (dev)", async () => {
     const app = makeApp();
     const pdf = Buffer.from("%PDF hello");

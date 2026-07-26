@@ -89,11 +89,24 @@ export function buildProof(parts: BuildProofParts): {
 }
 
 /**
+ * Strips a leading UTF-8 BOM and ASCII whitespace from a proof.json buffer, so
+ * a third-party file re-saved with a BOM or leading newline still parses. The
+ * outer proof object is NOT signed (only the inner base64 payload is), so
+ * trimming these bytes cannot affect any signature.
+ */
+export function stripLeadingWhitespace(body: Buffer): Buffer {
+  let i = 0;
+  if (body.length >= 3 && body[0] === 0xef && body[1] === 0xbb && body[2] === 0xbf) i = 3;
+  while (i < body.length && (body[i] === 0x20 || body[i] === 0x09 || body[i] === 0x0a || body[i] === 0x0d)) i++;
+  return i === 0 ? body : body.subarray(i);
+}
+
+/**
  * Parses and validates a proof.json. THROWS on any malformity — callers on the
  * public verify path MUST wrap this to fail closed (return an all-fail result).
  */
 export function readProof(proofBytes: Buffer): ReadProofResult {
-  const proof = proofSchema.parse(JSON.parse(proofBytes.toString("utf8")));
+  const proof = proofSchema.parse(JSON.parse(stripLeadingWhitespace(proofBytes).toString("utf8")));
   const statementBytes = Buffer.from(proof.dsseEnvelope.payload, "base64");
   const statement = statementSchema.parse(JSON.parse(statementBytes.toString("utf8")));
   const predicate = auditPredicateSchema.parse(statement.predicate);

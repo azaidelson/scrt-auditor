@@ -164,8 +164,12 @@ export function describeToolTarget(
 ): string {
   const rel = (value: unknown): string => {
     if (typeof value !== "string" || value.length === 0) return "";
-    if (!value.startsWith(repoDir)) return value;
-    return value.slice(repoDir.length).replace(/^\/+/, "") || ".";
+    if (value === repoDir) return ".";
+    // Require a path-separator boundary so a sibling dir sharing a string
+    // prefix (repoDir "/tmp/clone-ab" vs "/tmp/clone-abc/x") isn't mis-relativized.
+    const prefix = repoDir.endsWith("/") ? repoDir : `${repoDir}/`;
+    if (!value.startsWith(prefix)) return value;
+    return value.slice(prefix.length) || ".";
   };
   const withPath = (pattern: string, path: unknown): string => {
     const where = rel(path);
