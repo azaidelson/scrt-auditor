@@ -6,6 +6,7 @@ import { Card } from "../ui/Card.js";
 import { Field } from "../ui/Field.js";
 import { Input } from "../ui/Input.js";
 import { Button } from "../ui/Button.js";
+import { GoogleSignIn } from "../ui/GoogleSignIn.js";
 import { ShieldIcon } from "../ui/icons.js";
 
 export function Register({ onAuthed }: { onAuthed: (u: PublicUser) => void }) {
@@ -38,6 +39,7 @@ export function Register({ onAuthed }: { onAuthed: (u: PublicUser) => void }) {
         </div>
         <p className="ui-auth-tagline">AI code audits, cryptographically proven inside a TEE.</p>
         <h2>Register</h2>
+        <GoogleSignIn />
         <form onSubmit={submit} className="u-stack" noValidate>
           <Field label="Email">
             {(props) => (

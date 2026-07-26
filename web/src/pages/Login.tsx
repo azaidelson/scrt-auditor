@@ -1,19 +1,45 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { login, type PublicUser } from "../api.js";
 import { Card } from "../ui/Card.js";
 import { Field } from "../ui/Field.js";
 import { Input } from "../ui/Input.js";
 import { Button } from "../ui/Button.js";
+import { GoogleSignIn } from "../ui/GoogleSignIn.js";
 import { ShieldIcon } from "../ui/icons.js";
+
+function socialMessageFor(value: string | null): string | null {
+  switch (value) {
+    case "error":
+      return "Google sign-in failed, please try again";
+    case "unverified":
+      return "Your Google email isn't verified, so we can't sign you in.";
+    default:
+      return null;
+  }
+}
 
 export function Login({ onAuthed }: { onAuthed: (u: PublicUser) => void }) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [socialError, setSocialError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const nav = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+
+  // Read (and then strip) the ?social= redirect param exactly once on mount so a
+  // refresh doesn't re-show the failure message.
+  useEffect(() => {
+    const value = searchParams.get("social");
+    if (value === null) return;
+    setSocialError(socialMessageFor(value));
+    const next = new URLSearchParams(searchParams);
+    next.delete("social");
+    setSearchParams(next, { replace: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   async function submit(e: FormEvent) {
     e.preventDefault();
@@ -38,6 +64,12 @@ export function Login({ onAuthed }: { onAuthed: (u: PublicUser) => void }) {
         </div>
         <p className="ui-auth-tagline">AI code audits, cryptographically proven inside a TEE.</p>
         <h2>Log in</h2>
+        {socialError && (
+          <p className="ui-field__error" role="alert" style={{ marginBottom: "1rem" }}>
+            {socialError}
+          </p>
+        )}
+        <GoogleSignIn />
         <form onSubmit={submit} className="u-stack" noValidate>
           <Field label="Email">
             {(props) => (

@@ -61,6 +61,25 @@ export async function logout(): Promise<void> {
   await post("/api/logout", {});
 }
 
+/**
+ * Reports which social sign-in providers are configured on this deployment, so
+ * the login/register pages know whether to render the "Continue with Google"
+ * control. Resolves to `{ google: false }` on any failure so a hiccup on this
+ * endpoint never blocks the normal email/password form. Starting the flow
+ * itself is a full-page navigation (window.location = "/api/auth/google"),
+ * not a fetch, so there is no `google()` helper here.
+ */
+export async function authProviders(): Promise<{ google: boolean }> {
+  try {
+    const res = await fetch("/api/auth/providers", { credentials: "include" });
+    if (!res.ok) return { google: false };
+    const data = (await res.json()) as { google?: unknown };
+    return { google: data.google === true };
+  } catch {
+    return { google: false };
+  }
+}
+
 export async function me(): Promise<PublicUser | null> {
   const res = await fetch("/api/me", { credentials: "include" });
   if (res.status === 401) return null;
