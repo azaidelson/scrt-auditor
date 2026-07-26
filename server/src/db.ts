@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS audits (
   signature TEXT,
   pdf_path TEXT,
   bundle_path TEXT,
+  proof_path TEXT,
   error TEXT,
   created_at TEXT NOT NULL,
   finished_at TEXT
@@ -67,6 +68,15 @@ CREATE TABLE IF NOT EXISTS github_connections (
 );
 `;
 
+/** Adds columns to existing tables that predate them. CREATE TABLE IF NOT
+ * EXISTS never alters an already-created table, so new columns need this. */
+function migrate(db: Db): void {
+  const cols = (db.prepare("PRAGMA table_info(audits)").all() as { name: string }[]).map((c) => c.name);
+  if (!cols.includes("proof_path")) {
+    db.exec("ALTER TABLE audits ADD COLUMN proof_path TEXT");
+  }
+}
+
 export function cleanupOrphanedAudits(db: Db): void {
   db.prepare(
     "UPDATE audits SET status='failed', error='interrupted by restart', finished_at=? WHERE status IN ('queued','running')"
@@ -81,6 +91,7 @@ export function openDb(path: string): Db {
   db.pragma("journal_mode = WAL");
   db.pragma("foreign_keys = ON");
   db.exec(SCHEMA);
+  migrate(db);
   cleanupOrphanedAudits(db);
   return db;
 }
