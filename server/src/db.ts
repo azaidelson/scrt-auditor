@@ -66,6 +66,14 @@ CREATE TABLE IF NOT EXISTS github_connections (
   connected_at   TEXT    NOT NULL,
   updated_at     TEXT    NOT NULL
 );
+CREATE TABLE IF NOT EXISTS oauth_identities (
+  provider         TEXT    NOT NULL,
+  provider_user_id TEXT    NOT NULL,
+  user_id          INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  email            TEXT,
+  created_at       TEXT    NOT NULL,
+  PRIMARY KEY (provider, provider_user_id)
+);
 `;
 
 /** Adds columns to existing tables that predate them. CREATE TABLE IF NOT
