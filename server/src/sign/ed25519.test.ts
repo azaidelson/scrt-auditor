@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { generateKeyPair, signMessage, verifySignature, publicKeyRawHex } from "./ed25519.js";
+import { generateKeyPair, signMessage, verifySignature, publicKeyRawHex, publicKeyIdHex } from "./ed25519.js";
 
 describe("generateKeyPair + signMessage + verifySignature round-trip", () => {
   it("verifies a signature over a message with unicode/emoji and a newline", () => {
@@ -96,5 +96,20 @@ describe("publicKeyRawHex", () => {
     const keypairB = generateKeyPair();
 
     expect(publicKeyRawHex(keypairA.publicKeyPem)).not.toBe(publicKeyRawHex(keypairB.publicKeyPem));
+  });
+});
+
+describe("publicKeyIdHex", () => {
+  it("is a 64-char lowercase hex sha256 and is stable for a given key", () => {
+    const { publicKeyPem } = generateKeyPair();
+    const id = publicKeyIdHex(publicKeyPem);
+    expect(id).toMatch(/^[0-9a-f]{64}$/);
+    expect(publicKeyIdHex(publicKeyPem)).toBe(id);
+  });
+
+  it("differs for different keys", () => {
+    expect(publicKeyIdHex(generateKeyPair().publicKeyPem)).not.toBe(
+      publicKeyIdHex(generateKeyPair().publicKeyPem),
+    );
   });
 });
