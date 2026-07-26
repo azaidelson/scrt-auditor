@@ -34,6 +34,7 @@ const completeAudit: AuditDetailData = {
   createdAt: "2026-01-01T00:00:00Z",
   finishedAt: "2026-01-01T00:10:00Z",
   commitHash: "abcdef1234567890",
+  hasProof: true,
 };
 
 const runningAudit: AuditDetailData = {
@@ -83,7 +84,7 @@ describe("AuditDetail page", () => {
 
     await waitFor(() => expect(screen.getByText("Hardcoded credential")).toBeTruthy());
     expect(screen.getByText(/download pdf report/i)).toBeTruthy();
-    expect(screen.getByText(/download signed bundle/i)).toBeTruthy();
+    expect(screen.getByText(/download signed proof/i)).toBeTruthy();
   });
 
   it("replays the persisted log on load and shows a Cancel button while running", async () => {

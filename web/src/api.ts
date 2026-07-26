@@ -98,6 +98,21 @@ export async function verifyBundle(file: File | Blob): Promise<VerifyResult> {
   return (await res.json()) as VerifyResult;
 }
 
+/**
+ * Verifies a self-contained proof.json via the PUBLIC /api/verify endpoint,
+ * optionally with the report.pdf so pdf-integrity can pass. Sent as multipart.
+ */
+export async function verifyProof(proof: File | Blob, pdf?: File | Blob): Promise<VerifyResult> {
+  const form = new FormData();
+  form.append("proof", proof, "proof.json");
+  if (pdf) form.append("pdf", pdf, "report.pdf");
+  const res = await fetch("/api/verify", { method: "POST", body: form });
+  if (!res.ok) {
+    throw await apiErrorFrom(res);
+  }
+  return (await res.json()) as VerifyResult;
+}
+
 // ---------------------------------------------------------------------------
 // Audit API
 // ---------------------------------------------------------------------------
@@ -116,6 +131,8 @@ export interface AuditSummary {
 export interface AuditDetail extends AuditSummary {
   commitHash?: string;
   error?: string;
+  hasProof?: boolean;
+  hasBundle?: boolean;
 }
 
 export interface Finding {
@@ -140,6 +157,8 @@ interface AuditSummaryRow {
 interface AuditDetailRow extends AuditSummaryRow {
   commit_hash?: string | null;
   error?: string | null;
+  hasProof?: boolean;
+  hasBundle?: boolean;
 }
 
 function toAuditSummary(row: AuditSummaryRow): AuditSummary {
@@ -158,6 +177,8 @@ function toAuditDetail(row: AuditDetailRow): AuditDetail {
     ...toAuditSummary(row),
     commitHash: row.commit_hash ?? undefined,
     error: row.error ?? undefined,
+    hasProof: row.hasProof ?? false,
+    hasBundle: row.hasBundle ?? false,
   };
 }
 
@@ -210,6 +231,10 @@ export function reportPdfUrl(id: number): string {
 
 export function bundleZipUrl(id: number): string {
   return `/api/audits/${id}/bundle.zip`;
+}
+
+export function proofJsonUrl(id: number): string {
+  return `/api/audits/${id}/proof.json`;
 }
 
 export async function cancelAudit(id: number): Promise<{ status: string }> {
