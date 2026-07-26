@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { verifyBundle, type VerifyResult, type CheckStatus } from "./verify.js";
+import { verifyBundle, verifyProof, type VerifyResult, type CheckStatus } from "./verify.js";
 
 const STATUS_TAG: Record<CheckStatus, string> = {
   pass: "PASS",
@@ -20,19 +20,25 @@ export function formatResultText(result: VerifyResult): string {
   return lines.join("\n");
 }
 
-/** Reads a bundle .zip from disk and verifies it. */
-export async function verifyFile(path: string): Promise<VerifyResult> {
-  const zip = await readFile(path);
-  return verifyBundle(zip);
+/** Reads an artifact from disk and verifies it: a zip → verifyBundle; a
+ * proof.json (with optional report.pdf path) → verifyProof. Dispatches by first
+ * byte, matching the /api/verify route. */
+export async function verifyFile(path: string, pdfPath?: string): Promise<VerifyResult> {
+  const bytes = await readFile(path);
+  const isZip = bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04;
+  if (isZip) return verifyBundle(bytes);
+  const pdf = pdfPath ? await readFile(pdfPath) : undefined;
+  return verifyProof(bytes, pdf);
 }
 
 async function main(): Promise<void> {
   const path = process.argv[2];
+  const pdfPath = process.argv[3];
   if (!path) {
-    console.error("usage: verify <bundle.zip>");
+    console.error("usage: verify <proof.json|bundle.zip> [report.pdf]");
     process.exit(2);
   }
-  const result = await verifyFile(path);
+  const result = await verifyFile(path, pdfPath);
   console.log(formatResultText(result));
   process.exit(result.verified ? 0 : 1);
 }

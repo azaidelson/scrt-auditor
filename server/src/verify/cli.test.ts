@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { buildManifest } from "../sign/manifest.js";
 import { LocalSigner } from "../sign/signer.js";
 import { buildBundle, type BundleParts } from "../sign/bundle.js";
+import { buildProof } from "../sign/proof.js";
+import { generateKeyPair, signMessage } from "../sign/ed25519.js";
 import type { VerifyResult } from "./verify.js";
 import { formatResultText, verifyFile } from "./cli.js";
 
@@ -94,5 +96,34 @@ describe("verifyFile", () => {
     const result = await verifyFile(path);
 
     expect(result.verified).toBe(true);
+  });
+});
+
+describe("verifyFile with a proof.json", () => {
+  it("verifies a proof.json + pdf path", async () => {
+    const { publicKeyPem, privateKeyPem } = generateKeyPair();
+    const pdf = Buffer.from("%PDF a");
+    const { proofBytes } = buildProof({
+      pdf,
+      predicate: {
+        auditorVersion: "1.0.0", auditorImageDigest: "unknown", expectedMeasurementRef: "unset",
+        repo: "r", commit: "c", prompt: "p", model: "claude", modelId: "sonnet", modelEndpoint: "e",
+        confidentialityTier: "inference-off-tee",
+        providers: [{ backend: "claude", model: "sonnet", agentCount: 1, confidentialityTier: "inference-off-tee" }],
+        agents: [{ role: "orchestrator", modelId: "sonnet" }], createdAt: "2026-07-20T00:00:00.000Z",
+      },
+      publicKeyPem,
+      quote: "LOCAL-DEV-NO-ATTESTATION",
+      sign: (b) => signMessage(b, privateKeyPem),
+    });
+    const dir = mkdtempSync(join(tmpdir(), "svp-cli-"));
+    const proofPath = join(dir, "proof.json");
+    const pdfPath = join(dir, "report.pdf");
+    writeFileSync(proofPath, proofBytes);
+    writeFileSync(pdfPath, pdf);
+
+    const r = await verifyFile(proofPath, pdfPath);
+    expect(r.checks.find((c) => c.id === "pdf-integrity")!.status).toBe("pass");
+    expect(r.verified).toBe(true);
   });
 });
